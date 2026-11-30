@@ -16,6 +16,8 @@ interface Vm {
     function warp(uint256 newTimestamp) external;
 
     function etch(address target, bytes calldata newRuntimeBytecode) external;
+
+    function store(address target, bytes32 slot, bytes32 value) external;
 }
 
 /// @dev Minimal ERC-1271 smart wallet that approves digests signed by its owner key.
@@ -67,6 +69,7 @@ contract MockDeposits is IAntseedDeposits {
     mapping(address => address) public operators;
     mapping(address => uint256) public available;
     mapping(address => uint256) public reserved;
+    mapping(address => uint256) public lastActivity;
 
     constructor(IERC20 token_) {
         token = token_;
@@ -83,6 +86,7 @@ contract MockDeposits is IAntseedDeposits {
     function deposit(address buyer, uint256 amount) external override {
         require(token.transferFrom(msg.sender, address(this), amount), "TRANSFER_FROM");
         available[buyer] += amount;
+        lastActivity[buyer] = block.timestamp;
     }
 
     function withdraw(address buyer, uint256 amount) external override {
@@ -92,12 +96,13 @@ contract MockDeposits is IAntseedDeposits {
     }
 
     function getBuyerBalance(address buyer) external view override returns (uint256, uint256, uint256) {
-        return (available[buyer], reserved[buyer], 0);
+        return (available[buyer], reserved[buyer], lastActivity[buyer]);
     }
 
     function consume(address buyer, uint256 amount) external {
         require(available[buyer] >= amount, "INSUFFICIENT");
         available[buyer] -= amount;
+        lastActivity[buyer] = block.timestamp;
         require(token.transfer(address(0xD00D), amount), "TRANSFER");
     }
 
@@ -105,17 +110,20 @@ contract MockDeposits is IAntseedDeposits {
         require(available[buyer] >= amount, "INSUFFICIENT");
         available[buyer] -= amount;
         reserved[buyer] += amount;
+        lastActivity[buyer] = block.timestamp;
     }
 
     function release(address buyer, uint256 amount) external {
         require(reserved[buyer] >= amount, "INSUFFICIENT");
         reserved[buyer] -= amount;
         available[buyer] += amount;
+        lastActivity[buyer] = block.timestamp;
     }
 
     function consumeReserved(address buyer, uint256 amount) external {
         require(reserved[buyer] >= amount, "INSUFFICIENT");
         reserved[buyer] -= amount;
+        lastActivity[buyer] = block.timestamp;
         require(token.transfer(address(0xD00D), amount), "TRANSFER");
     }
 
@@ -288,6 +296,10 @@ contract AntseedBuyerOperatorTest {
         return abi.encodePacked(r, s, v);
     }
 
+    function _unlockWithdrawals() internal {
+        vm.warp(block.timestamp + operator.WITHDRAWAL_LOCK_DURATION());
+    }
+
     function testDepositForFundsBuyerWhenOperatorAccepted() public {
         setUp();
         usdc.mint(address(operator), 100_000_000);
@@ -405,8 +417,82 @@ contract AntseedBuyerOperatorTest {
         operator.depositForWithId(buyer, 2_000_000, 1_000_000, "tx:track");
         require(operator.totalPrincipalDeposited(buyer) == 6_000_000, "principal after depositForWithId");
         require(operator.totalBonusDeposited(buyer) == 2_000_000, "bonus after depositForWithId");
-        // withdrawable is principal only
+        require(operator.withdrawablePrincipal(buyer) == 0, "principal locked after deposit");
+        _unlockWithdrawals();
         require(operator.withdrawablePrincipal(buyer) == 6_000_000, "withdrawable equals principal only");
+    }
+
+    function testWithdrawalLockBlocksFundsWithdrawalsAndUnlocksAtBoundary() public {
+        setUp();
+        usdc.mint(address(operator), 100_000_000);
+        address buyerAddr = vm.addr(BUYER_PK);
+        bytes32 channelId = keccak256("locked-channel");
+        channels.setChannelBuyer(channelId, buyerAddr);
+        operator.acceptBuyerOperator(buyerAddr, 1, "");
+        operator.depositFor(buyerAddr, 4_000_000, 1_000_000);
+
+        uint256 unlockAt = block.timestamp + operator.WITHDRAWAL_LOCK_DURATION();
+        require(operator.withdrawalUnlockAt(buyerAddr) == unlockAt, "unlock timestamp tracked");
+        require(operator.withdrawablePrincipal(buyerAddr) == 0, "principal unavailable while locked");
+
+        bytes memory withdrawSig = _signWithdraw(BUYER_PK, buyerAddr, 1_000_000, recipient, 0);
+        (bool ok, bytes memory ret) =
+            address(operator).call(abi.encodeCall(AntseedBuyerOperator.withdrawPrincipal, (buyerAddr, 1_000_000, recipient, 0, withdrawSig)));
+        require(!ok && bytes4(ret) == AntseedBuyerOperator.WithdrawalLocked.selector, "principal withdraw locked");
+
+        bytes memory revokeSig = _signRevokeOperator(BUYER_PK, buyerAddr, 0);
+        (ok, ret) =
+            address(operator).call(abi.encodeWithSignature("revokeOperator(address,uint256,bytes)", buyerAddr, 0, revokeSig));
+        require(!ok && bytes4(ret) == AntseedBuyerOperator.WithdrawalLocked.selector, "operator revoke locked");
+
+        operator.requestClose(channelId, 0, _signRequestClose(BUYER_PK, channelId, 0));
+        require(channels.requestCloseCalls() == 1, "request close remains available");
+        operator.withdrawChannel(channelId, 1, _signWithdrawChannel(BUYER_PK, channelId, 1));
+        require(channels.withdrawCalls() == 1, "channel withdraw remains available");
+
+        vm.warp(unlockAt);
+        require(operator.withdrawablePrincipal(buyerAddr) == 4_000_000, "principal unlocks at boundary");
+        operator.withdrawPrincipal(buyerAddr, 1_000_000, recipient, 2, _signWithdraw(BUYER_PK, buyerAddr, 1_000_000, recipient, 2));
+        require(usdc.balanceOf(recipient) == 1_000_000, "withdraw succeeds at boundary");
+    }
+
+    function testNewDepositRestartsWithdrawalLock() public {
+        setUp();
+        usdc.mint(address(operator), 100_000_000);
+        operator.acceptBuyerOperator(buyer, 1, "");
+        operator.depositFor(buyer, 2_000_000, 0);
+        vm.warp(block.timestamp + operator.WITHDRAWAL_LOCK_DURATION() - 1);
+        require(operator.withdrawablePrincipal(buyer) == 0, "first deposit still locked");
+
+        operator.depositForWithId(buyer, 1_000_000, 0, "top-up");
+        require(
+            operator.withdrawalUnlockAt(buyer) == block.timestamp + operator.WITHDRAWAL_LOCK_DURATION(),
+            "top-up restarts lock"
+        );
+        vm.warp(block.timestamp + operator.WITHDRAWAL_LOCK_DURATION() - 1);
+        require(operator.withdrawablePrincipal(buyer) == 0, "top-up remains locked");
+        vm.warp(block.timestamp + 1);
+        require(operator.withdrawablePrincipal(buyer) == 3_000_000, "top-up unlocks after full duration");
+    }
+
+    function testPreLockUpgradeUsesAntseedActivityAsConservativeFallback() public {
+        setUp();
+        usdc.mint(address(operator), 100_000_000);
+        operator.acceptBuyerOperator(buyer, 1, "");
+        operator.depositFor(buyer, 2_000_000, 0);
+        uint256 legacyActivityAt = block.timestamp;
+
+        bytes32 lastDepositSlot = keccak256(abi.encode(buyer, uint256(14)));
+        vm.store(address(operator), lastDepositSlot, bytes32(0));
+
+        require(
+            operator.withdrawalUnlockAt(buyer) == legacyActivityAt + operator.WITHDRAWAL_LOCK_DURATION(),
+            "legacy activity starts fallback lock"
+        );
+        vm.warp(operator.withdrawalUnlockAt(buyer) - 1);
+        require(operator.withdrawablePrincipal(buyer) == 0, "legacy account remains locked");
+        vm.warp(block.timestamp + 1);
+        require(operator.withdrawablePrincipal(buyer) == 2_000_000, "legacy account unlocks after fallback");
     }
 
     function testWithdrawPrincipalWithBuyerSig() public {
@@ -417,6 +503,8 @@ contract AntseedBuyerOperatorTest {
         operator.acceptBuyerOperator(buyerAddr, 1, "");
         operator.depositFor(buyerAddr, 8_000_000, 2_000_000);
 
+        require(operator.withdrawablePrincipal(buyerAddr) == 0, "principal initially locked");
+        _unlockWithdrawals();
         require(operator.withdrawablePrincipal(buyerAddr) == 8_000_000, "full principal withdrawable");
 
         // Withdraw part of principal
@@ -458,6 +546,7 @@ contract AntseedBuyerOperatorTest {
         address buyerAddr = vm.addr(BUYER_PK);
         operator.acceptBuyerOperator(buyerAddr, 1, "");
         operator.depositFor(buyerAddr, 5_000_000, 2_000_000);
+        _unlockWithdrawals();
 
         require(deposits.available(buyerAddr) == 7_000_000, "full deposit in vault");
         require(operator.withdrawablePrincipal(buyerAddr) == 5_000_000, "only principal withdrawable");
@@ -482,6 +571,7 @@ contract AntseedBuyerOperatorTest {
         address buyerAddr = vm.addr(BUYER_PK);
         operator.acceptBuyerOperator(buyerAddr, 1, "");
         operator.depositFor(buyerAddr, 3_000_000, 1_000_000);
+        _unlockWithdrawals();
 
         // 1_000_000 * 1 / 3_000_000 rounds up to 1, so dust withdrawals still forfeit bonus
         require(operator.bonusForfeitOnWithdraw(buyerAddr, 1) == 1, "dust forfeit rounds up");
@@ -505,6 +595,7 @@ contract AntseedBuyerOperatorTest {
         operator.acceptBuyerOperator(buyerAddr, 1, "");
         operator.depositFor(buyerAddr, 10_000_000, 2_000_000);
         deposits.consume(buyerAddr, 6_000_000);
+        _unlockWithdrawals();
 
         (uint256 principal, uint256 bonus) = operator.remainingCredits(buyerAddr);
         (uint256 locked, uint256 earned) = operator.remainingBonusBreakdown(buyerAddr);
@@ -544,6 +635,7 @@ contract AntseedBuyerOperatorTest {
         address buyerA = vm.addr(pkA);
         operator.acceptBuyerOperator(buyerA, 1, "");
         operator.depositFor(buyerA, 10_000_000, 2_000_000);
+        _unlockWithdrawals();
         operator.withdrawPrincipal(buyerA, 2_000_000, recipient, 0, _signWithdraw(pkA, buyerA, 2_000_000, recipient, 0));
         deposits.consume(buyerA, 8_000_000);
 
@@ -552,6 +644,7 @@ contract AntseedBuyerOperatorTest {
         address buyerB = vm.addr(pkB);
         operator.acceptBuyerOperator(buyerB, 1, "");
         operator.depositFor(buyerB, 10_000_000, 2_000_000);
+        _unlockWithdrawals();
         deposits.consume(buyerB, 8_000_000);
         operator.withdrawPrincipal(buyerB, 2_000_000, recipient, 0, _signWithdraw(pkB, buyerB, 2_000_000, recipient, 0));
 
@@ -573,6 +666,7 @@ contract AntseedBuyerOperatorTest {
 
         // Cap reached -> next deposit carries zero bonus
         operator.depositFor(buyerAddr, 5_000_000, 0);
+        _unlockWithdrawals();
         (uint256 locked, uint256 earned) = operator.remainingBonusBreakdown(buyerAddr);
         require(locked == 0 && earned == 2_000_000, "earned bonus remains unlocked across zero-bonus deposit");
         require(operator.bonusForfeitOnWithdraw(buyerAddr, 5_000_000) == 0, "no forfeit on zero-bonus principal");
@@ -592,6 +686,7 @@ contract AntseedBuyerOperatorTest {
         operator.acceptBuyerOperator(buyerAddr, 1, "");
         operator.depositFor(buyerAddr, 10_000_000, 2_000_000);
         deposits.consume(buyerAddr, 5_000_000);
+        _unlockWithdrawals();
 
         // Withdraw remaining principal -> keeps 1M earned bonus spendable in AntSeed
         operator.withdrawPrincipal(buyerAddr, 5_000_000, recipient, 0, _signWithdraw(BUYER_PK, buyerAddr, 5_000_000, recipient, 0));
@@ -621,6 +716,7 @@ contract AntseedBuyerOperatorTest {
 
         // Consume 2_500_000 more -> total spent 2_500_001 -> principal = 499_999 < bonus = 1_000_000
         deposits.consume(buyerAddr, 2_500_000);
+        _unlockWithdrawals();
         (uint256 principal, uint256 bonus) = operator.remainingCredits(buyerAddr);
         (locked, earned) = operator.remainingBonusBreakdown(buyerAddr);
         require(principal == 499_999 && bonus == 1_000_000, "bonus exceeds remaining principal");
@@ -646,6 +742,7 @@ contract AntseedBuyerOperatorTest {
         operator.acceptBuyerOperator(buyerAddr, 1, "");
         operator.depositFor(buyerAddr, 10_000_000, 2_000_000);
         deposits.reserve(buyerAddr, 4_000_000);
+        _unlockWithdrawals();
 
         // Withdraw all unreserved principal (6M) -> forfeits 60% of 2M = 1.2M
         operator.withdrawPrincipal(buyerAddr, 6_000_000, recipient, 0, _signWithdraw(BUYER_PK, buyerAddr, 6_000_000, recipient, 0));
@@ -692,6 +789,7 @@ contract AntseedBuyerOperatorTest {
             uint256 reserved = remainingAfterUse > 0 ? uint256(rawReserved) % (remainingAfterUse + 1) : 0;
             if (reserved > 0) deposits.reserve(buyerAddr, reserved);
         }
+        _unlockWithdrawals();
 
         uint256 withdrawable = operator.withdrawablePrincipal(buyerAddr);
         (uint256 pBefore, uint256 bBefore) = operator.remainingCredits(buyerAddr);
@@ -726,6 +824,7 @@ contract AntseedBuyerOperatorTest {
         operator.acceptBuyerOperator(buyerAddr, 1, "");
         operator.depositFor(buyerAddr, 10_000_000, 2_000_000);
         deposits.reserve(buyerAddr, 2_000_000);
+        _unlockWithdrawals();
 
         require(operator.withdrawablePrincipal(buyerAddr) == 8_000_000, "reserved principal not withdrawable");
 
@@ -766,6 +865,7 @@ contract AntseedBuyerOperatorTest {
         address buyerAddr = vm.addr(BUYER_PK);
         operator.acceptBuyerOperator(buyerAddr, 1, "");
         operator.depositFor(buyerAddr, 4_000_000, 0);
+        _unlockWithdrawals();
 
         bytes memory sig = _signWithdraw(BUYER_PK, buyerAddr, 4_000_000, recipient, 0);
         operator.withdrawPrincipal(buyerAddr, 4_000_000, recipient, 0, sig);
@@ -782,11 +882,13 @@ contract AntseedBuyerOperatorTest {
 
         operator.depositFor(buyer, 10_000_000, 2_000_000);
         deposits.consume(buyer, 3_000_000);
+        _unlockWithdrawals();
         require(operator.withdrawablePrincipal(buyer) == 7_000_000, "view accounts for pending usage");
 
         deposits.consume(buyer, 9_000_000);
 
         operator.depositForWithId(buyer, 5_000_000, 1_000_000, "tx:after-usage");
+        _unlockWithdrawals();
 
         require(operator.principalRemaining(buyer) == 5_000_000, "new principal remains");
         require(operator.bonusRemaining(buyer) == 1_000_000, "new bonus remains");
@@ -802,6 +904,7 @@ contract AntseedBuyerOperatorTest {
         deposits.consume(buyer, 12_000_000);
 
         operator.depositForWithId(buyer, 5_000_000, 1_000_000, "tx:after-usage");
+        _unlockWithdrawals();
 
         require(operator.principalRemaining(buyer) == 5_000_000, "new principal remains");
         require(operator.bonusRemaining(buyer) == 1_000_000, "new bonus remains");
@@ -815,6 +918,7 @@ contract AntseedBuyerOperatorTest {
         BuyerCaller buyerCaller = new BuyerCaller(operator);
         operator.acceptBuyerOperator(address(buyerCaller), 1, "");
         operator.depositFor(address(buyerCaller), 5_000_000, 2_000_000);
+        _unlockWithdrawals();
 
         require(buyerCaller.callRevokeOperator(address(buyerCaller)), "buyer can revoke");
 
@@ -832,6 +936,7 @@ contract AntseedBuyerOperatorTest {
         address buyerAddr = vm.addr(BUYER_PK);
         operator.acceptBuyerOperator(buyerAddr, 1, "");
         operator.depositFor(buyerAddr, 4_000_000, 1_000_000);
+        _unlockWithdrawals();
 
         uint256 nonce = operator.usedNonces(buyerAddr);
         bytes memory sig = _signRevokeOperator(BUYER_PK, buyerAddr, nonce);
@@ -1217,6 +1322,7 @@ contract AntseedBuyerOperatorTest {
         usdc.mint(address(operator), 100_000_000);
         operator.acceptBuyerOperator(buyer, 1, "");
         operator.depositFor(buyer, 5_000_000, 2_000_000);
+        _unlockWithdrawals();
 
         operator.revokeOperator(buyer);
 
@@ -1238,6 +1344,7 @@ contract AntseedBuyerOperatorTest {
         address wallet = address(new Mock1271Wallet(vm.addr(BUYER_PK)));
         operator.acceptBuyerOperator(wallet, 1, "");
         operator.depositFor(wallet, 5_000_000, 1_000_000);
+        _unlockWithdrawals();
 
         bytes memory sig = _signWithdraw(BUYER_PK, wallet, 2_000_000, recipient, 0);
         operator.withdrawPrincipal(wallet, 2_000_000, recipient, 0, sig);
@@ -1271,6 +1378,7 @@ contract AntseedBuyerOperatorTest {
         address wallet = address(new Mock1271Wallet(vm.addr(BUYER_PK)));
         operator.acceptBuyerOperator(wallet, 1, "");
         operator.depositFor(wallet, 4_000_000, 1_000_000);
+        _unlockWithdrawals();
 
         operator.revokeOperator(wallet, 0, _signRevokeOperator(BUYER_PK, wallet, 0));
 

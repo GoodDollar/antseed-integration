@@ -43,9 +43,11 @@ contract AntseedBuyerOperator is Initializable, UUPSUpgradeable {
     mapping(address => bool) private _deprecatedBuyerAccountingMigrated;
     mapping(address => uint256) public usedNonces;
     mapping(address => uint256) public earnedBonus;
+    mapping(address => uint256) public lastDepositAt;
 
-    uint256[49] private __gap;
+    uint256[48] private __gap;
 
+    uint256 public constant WITHDRAWAL_LOCK_DURATION = 14 days;
     bytes32 public constant WITHDRAW_TYPEHASH = keccak256("WithdrawPrincipal(address buyer,uint256 amount,address recipient,uint256 nonce)");
     bytes32 public constant REQUEST_CLOSE_TYPEHASH = keccak256("RequestClose(bytes32 channelId,uint256 nonce)");
     bytes32 public constant WITHDRAW_CHANNEL_TYPEHASH = keccak256("WithdrawChannel(bytes32 channelId,uint256 nonce)");
@@ -76,6 +78,7 @@ contract AntseedBuyerOperator is Initializable, UUPSUpgradeable {
     error InvalidSignature();
     error InvalidNonce();
     error CloseChannelsBeforeRevoke(uint256 reserved);
+    error WithdrawalLocked(uint256 unlockAt);
 
     modifier onlyAdmin() {
         if (msg.sender != admin && msg.sender != owner) revert NotOwner();
@@ -191,6 +194,7 @@ contract AntseedBuyerOperator is Initializable, UUPSUpgradeable {
         principalRemaining[buyer] += principal;
         bonusRemaining[buyer] += bonus;
         lastAccountedBalance[buyer] += principal + bonus;
+        lastDepositAt[buyer] = block.timestamp;
     }
 
     function depositFor(address buyer, uint256 principal, uint256 bonus) external nonReentrant onlyAdmin {
@@ -231,6 +235,7 @@ contract AntseedBuyerOperator is Initializable, UUPSUpgradeable {
         if (buyer == address(0) || recipient == address(0)) revert InvalidAddress();
         if (amount == 0) revert InvalidAmount();
         _useBuyerSig(buyer, nonce, keccak256(abi.encode(WITHDRAW_TYPEHASH, buyer, amount, recipient, nonce)), buyerSig);
+        _requireWithdrawalUnlocked(buyer);
 
         _requireDepositsOperator(buyer);
         uint256 forfeit;
@@ -257,7 +262,20 @@ contract AntseedBuyerOperator is Initializable, UUPSUpgradeable {
     /// @dev Reserved funds count as principal, so the unused bonus must stay available in deposits.
     function withdrawablePrincipal(address buyer) public view returns (uint256) {
         (uint256 principal, uint256 bonus, , uint256 available, ) = _pendingCredits(buyer);
+        if (block.timestamp < withdrawalUnlockAt(buyer)) return 0;
         return _withdrawablePrincipal(principal, bonus, available);
+    }
+
+    /// @notice Returns the timestamp at which buyer-initiated withdrawal and revoke actions unlock.
+    /// @dev For accounts funded before `lastDepositAt` was introduced, use AntSeed's last-activity
+    ///      timestamp as a conservative migration fallback.
+    function withdrawalUnlockAt(address buyer) public view returns (uint256) {
+        uint256 depositedAt = lastDepositAt[buyer];
+        if (depositedAt == 0) {
+            (, , uint256 lastActivityAt) = _deposits().getBuyerBalance(buyer);
+            depositedAt = lastActivityAt;
+        }
+        return depositedAt == 0 ? 0 : depositedAt + WITHDRAWAL_LOCK_DURATION;
     }
 
     /// @notice Returns the buyer's unused principal and bonus, including usage not yet accounted.
@@ -304,6 +322,7 @@ contract AntseedBuyerOperator is Initializable, UUPSUpgradeable {
     }
 
     function _revokeOperator(address buyer) internal {
+        _requireWithdrawalUnlocked(buyer);
         _requireDepositsOperator(buyer);
         _withdrawUnusedBonus(buyer);
         (, uint256 reserved, ) = _deposits().getBuyerBalance(buyer);
@@ -348,6 +367,7 @@ contract AntseedBuyerOperator is Initializable, UUPSUpgradeable {
         } else {
             _requireBuyerOrAdmin(buyer);
         }
+
         _channels().withdraw(channelId);
         emit ChannelWithdrawn(channelId, buyer, msg.sender);
     }
@@ -369,6 +389,12 @@ contract AntseedBuyerOperator is Initializable, UUPSUpgradeable {
 
     function _requireDepositsOperator(address buyer) internal view {
         if (_deposits().getOperator(buyer) != address(this)) revert NotDepositsOperator();
+    }
+
+    /// @dev The delay prevents deposit/withdraw cycling from being used to abuse the credit program.
+    function _requireWithdrawalUnlocked(address buyer) internal view {
+        uint256 unlockAt = withdrawalUnlockAt(buyer);
+        if (block.timestamp < unlockAt) revert WithdrawalLocked(unlockAt);
     }
 
     function _requireBuyerOrAdmin(address buyer) internal view {

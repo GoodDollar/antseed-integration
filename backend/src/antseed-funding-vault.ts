@@ -9,6 +9,7 @@ const FUNDING_VAULT_ABI = [
   "function revokeOperator(address buyer, uint256 nonce, bytes buyerSig)",
   "function withdrawPrincipal(address buyer, uint256 amount, address recipient, uint256 nonce, bytes buyerSig)",
   "function withdrawablePrincipal(address buyer) view returns (uint256)",
+  "function withdrawalUnlockAt(address buyer) view returns (uint256)",
   "function remainingCredits(address buyer) view returns (uint256 principal, uint256 bonus)",
   "function remainingBonusBreakdown(address buyer) view returns (uint256 locked, uint256 earned)",
   "function bonusForfeitOnWithdraw(address buyer, uint256 amount) view returns (uint256)",
