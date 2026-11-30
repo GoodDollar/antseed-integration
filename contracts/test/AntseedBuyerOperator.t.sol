@@ -850,12 +850,13 @@ contract AntseedBuyerOperatorTest {
         operator.acceptBuyerOperator(buyerAddr, 1, "");
         operator.depositFor(buyerAddr, 4_000_000, 2_000_000);
         deposits.reserve(buyerAddr, 5_000_000);
+        _unlockWithdrawals();
 
         require(operator.withdrawablePrincipal(buyerAddr) == 0, "nothing withdrawable");
 
         bytes memory sig = _signWithdraw(BUYER_PK, buyerAddr, 1, recipient, 0);
-        (bool ok, ) = address(operator).call(abi.encodeCall(AntseedBuyerOperator.withdrawPrincipal, (buyerAddr, 1, recipient, 0, sig)));
-        require(!ok, "withdraw rejected");
+        (bool ok, bytes memory ret) = address(operator).call(abi.encodeCall(AntseedBuyerOperator.withdrawPrincipal, (buyerAddr, 1, recipient, 0, sig)));
+        require(!ok && bytes4(ret) == AntseedBuyerOperator.InsufficientPrincipal.selector, "reserved principal rejected");
     }
 
     function testWithdrawPrincipalWithoutBonusForfeitsNothing() public {
