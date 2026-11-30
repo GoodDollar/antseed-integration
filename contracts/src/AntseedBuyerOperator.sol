@@ -267,15 +267,9 @@ contract AntseedBuyerOperator is Initializable, UUPSUpgradeable {
     }
 
     /// @notice Returns the timestamp at which buyer-initiated withdrawal and revoke actions unlock.
-    /// @dev For accounts funded before `lastDepositAt` was introduced, use AntSeed's last-activity
-    ///      timestamp as a conservative migration fallback.
     function withdrawalUnlockAt(address buyer) public view returns (uint256) {
         uint256 depositedAt = lastDepositAt[buyer];
-        if (depositedAt == 0) {
-            (, , uint256 lastActivityAt) = _deposits().getBuyerBalance(buyer);
-            depositedAt = lastActivityAt;
-        }
-        return depositedAt == 0 ? 0 : depositedAt + WITHDRAWAL_LOCK_DURATION;
+        return depositedAt + WITHDRAWAL_LOCK_DURATION;
     }
 
     /// @notice Returns the buyer's unused principal and bonus, including usage not yet accounted.
