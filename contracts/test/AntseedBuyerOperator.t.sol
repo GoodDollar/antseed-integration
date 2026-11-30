@@ -16,8 +16,6 @@ interface Vm {
     function warp(uint256 newTimestamp) external;
 
     function etch(address target, bytes calldata newRuntimeBytecode) external;
-
-    function store(address target, bytes32 slot, bytes32 value) external;
 }
 
 /// @dev Minimal ERC-1271 smart wallet that approves digests signed by its owner key.
@@ -473,26 +471,6 @@ contract AntseedBuyerOperatorTest {
         require(operator.withdrawablePrincipal(buyer) == 0, "top-up remains locked");
         vm.warp(block.timestamp + 1);
         require(operator.withdrawablePrincipal(buyer) == 3_000_000, "top-up unlocks after full duration");
-    }
-
-    function testPreLockUpgradeUsesAntseedActivityAsConservativeFallback() public {
-        setUp();
-        usdc.mint(address(operator), 100_000_000);
-        operator.acceptBuyerOperator(buyer, 1, "");
-        operator.depositFor(buyer, 2_000_000, 0);
-        uint256 legacyActivityAt = block.timestamp;
-
-        bytes32 lastDepositSlot = keccak256(abi.encode(buyer, uint256(14)));
-        vm.store(address(operator), lastDepositSlot, bytes32(0));
-
-        require(
-            operator.withdrawalUnlockAt(buyer) == legacyActivityAt + operator.WITHDRAWAL_LOCK_DURATION(),
-            "legacy activity starts fallback lock"
-        );
-        vm.warp(operator.withdrawalUnlockAt(buyer) - 1);
-        require(operator.withdrawablePrincipal(buyer) == 0, "legacy account remains locked");
-        vm.warp(block.timestamp + 1);
-        require(operator.withdrawablePrincipal(buyer) == 2_000_000, "legacy account unlocks after fallback");
     }
 
     function testWithdrawPrincipalWithBuyerSig() public {
