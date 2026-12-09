@@ -2484,3 +2484,24 @@ test("configFromEnv scales MAX_BONUS_CAP_USD to 6-decimal micro-USD units", () =
   });
   assert.equal(customCfg.MAX_BONUS_CAP_USD, 250_000_000n);
 });
+
+test("configFromEnv and /config/values reflect REGULAR_BONUS_BPS and STREAMING_BONUS_BPS overrides", async () => {
+  const customEnv = env({
+    REGULAR_BONUS_BPS: "500",
+    STREAMING_BONUS_BPS: "0"
+  });
+  const cfg = configFromEnv(customEnv);
+  assert.equal(cfg.REGULAR_BONUS_BPS, 500n);
+  assert.equal(cfg.STREAMING_BONUS_BPS, 0n);
+
+  const res = await worker.fetch(new Request("https://worker.test/config/values"), customEnv, makeExecutionContext());
+  assert.equal(res.status, 200);
+  const body = (await res.json()) as {
+    config: {
+      REGULAR_BONUS_BPS: string;
+      STREAMING_BONUS_BPS: string;
+    };
+  };
+  assert.equal(body.config.REGULAR_BONUS_BPS, "500");
+  assert.equal(body.config.STREAMING_BONUS_BPS, "0");
+});
