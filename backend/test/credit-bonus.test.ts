@@ -102,6 +102,17 @@ test("custom regular and streaming bonus bps override defaults including zero", 
   );
   assert.equal(zeroBonus.bonusUsd, 0n);
   assert.equal(zeroBonus.totalCreditUsd, 10_000_000n);
+
+  const zeroStreamBonus = calculateCreditWithBonus(
+    10_000_000_000_000_000_000n,
+    "streamCron",
+    true,
+    GD_PRICE,
+    0n,
+    0n
+  );
+  assert.equal(zeroStreamBonus.bonusUsd, 0n);
+  assert.equal(zeroStreamBonus.totalCreditUsd, 10_000_000n);
 });
 
 test("G$ wei converts to micro-USD and monthly stream cap", () => {
