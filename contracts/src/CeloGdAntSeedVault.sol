@@ -65,6 +65,7 @@ contract CeloGdAntSeedVault is Initializable, UUPSUpgradeable {
     error NegativeFlowRate();
     error TransferFailed();
     error FirstDepositBelowMinimum();
+    error DepositBelowMinimum();
     error StreamRateBelowMinimum();
     error InvalidPriceConfig();
     error MissingBuyerAddress();
@@ -297,7 +298,12 @@ contract CeloGdAntSeedVault is Initializable, UUPSUpgradeable {
         if (amount == 0) revert ZeroAmount();
         address buyer = _decodeBuyer(data);
         if (buyer == address(0)) revert MissingBuyerAddress();
-        if (totalDepositedGd[account] == 0 && gdUsdPerToken(uint128(amount)) < minFirstDepositUsd) revert FirstDepositBelowMinimum();
+        uint256 depositUsd = gdUsdPerToken(uint128(amount));
+        if (totalDepositedGd[account] == 0) {
+            if (depositUsd < minFirstDepositUsd) revert FirstDepositBelowMinimum();
+        } else {
+            if (depositUsd < minFirstDepositUsd / 10) revert DepositBelowMinimum();
+        }
         totalDepositedGd[account] += amount;
         emit GdDeposited(account, buyer, amount, data);
     }

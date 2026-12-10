@@ -342,12 +342,45 @@ contract CeloGdAntSeedVaultTest {
     function testRejectsFirstDepositBelowOneUsdAndAllowsLaterSmallTopUps() public {
         setUp();
         user.approveVault(2 ether);
-        (bool ok, ) = address(user).call(abi.encodeWithSignature("deposit(uint256)", 0.5 ether));
+        (bool ok, bytes memory err) = address(user).call(abi.encodeWithSignature("deposit(uint256)", 0.5 ether));
         require(!ok, "first deposit below minimum rejected");
+        require(bytes4(err) == CeloGdAntSeedVault.FirstDepositBelowMinimum.selector, "wrong first deposit error");
 
         user.deposit(1 ether);
+
+        (ok, err) = address(user).call(abi.encodeWithSignature("deposit(uint256)", 0.09 ether));
+        require(!ok, "subsequent deposit below 10% minimum rejected");
+        require(bytes4(err) == CeloGdAntSeedVault.DepositBelowMinimum.selector, "wrong subsequent deposit error");
+
+        user.deposit(0.1 ether);
         user.deposit(0.25 ether);
-        require(vault.totalDepositedGd(address(user)) == 1.25 ether, "subsequent top up allowed");
+        require(vault.totalDepositedGd(address(user)) == 1.35 ether, "subsequent top ups at or above 10% allowed");
+    }
+
+    function testErc677RejectsSubsequentDepositBelowTenPercentMinimum() public {
+        setUp();
+        user.transferAndCall(1 ether);
+
+        (bool ok, ) = address(user).call(abi.encodeWithSignature("transferAndCall(uint256)", 0.05 ether));
+        require(!ok, "erc677 subsequent deposit below 10% minimum rejected");
+
+        user.transferAndCall(0.1 ether);
+        require(vault.totalDepositedGd(address(user)) == 1.1 ether, "erc677 subsequent deposit at 10% allowed");
+    }
+
+    function testSubsequentDepositTracksUpdatedMinimumThreshold() public {
+        setUp();
+        user.approveVault(3 ether);
+        user.deposit(1 ether);
+
+        vault.setMinimumUsdThresholds(2 ether, 1 ether);
+
+        (bool ok, bytes memory err) = address(user).call(abi.encodeWithSignature("deposit(uint256)", 0.19 ether));
+        require(!ok, "subsequent deposit below updated 10% minimum rejected");
+        require(bytes4(err) == CeloGdAntSeedVault.DepositBelowMinimum.selector, "wrong updated subsequent deposit error");
+
+        user.deposit(0.2 ether);
+        require(vault.totalDepositedGd(address(user)) == 1.2 ether, "subsequent deposit at updated 10% minimum allowed");
     }
 
     function testRegisterSuperAppCallsConfiguredHost() public {
