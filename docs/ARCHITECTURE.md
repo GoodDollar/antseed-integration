@@ -28,7 +28,7 @@ A Celo-side G$ vault for credit issuance without a bridge. It supports:
 - ERC777 `tokensReceived` single-transaction deposits
 - classic ERC-20 `deposit` fallback
 - GoodID check (backend only): the backend calls `getWhitelistedRoot(account)` on `CELO_GOODID_ADDRESS`; a non-zero root enables bonus credits and root-account aggregation; GoodID is **not** enforced at the contract level
-- minimum USD thresholds enforced on-chain: `minFirstDepositUsd` (first deposit) and `minMonthlyStreamUsd` (stream rate); converted using `reservePriceOracle.currentPrice(bytes32)` or a configurable `fallbackGdUsdPerToken`
+- minimum USD thresholds enforced on-chain: `minFirstDepositUsd` (first deposit), `minFirstDepositUsd / 10` (subsequent deposits), and `minMonthlyStreamUsd` (stream rate); converted using `reservePriceOracle.currentPrice(bytes32)` or a configurable `fallbackGdUsdPerToken`
 - Superfluid SuperApp `afterAgreementCreated`, `afterAgreementUpdated`, and `afterAgreementTerminated` callbacks
 - stream state events for Worker-side bonus accounting
 
