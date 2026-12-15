@@ -383,6 +383,17 @@ contract CeloGdAntSeedVaultTest {
         require(vault.totalDepositedGd(address(user)) == 1.2 ether, "subsequent deposit at updated 10% minimum allowed");
     }
 
+    function testSubsequentDepositAboveUint128MaxNotMisquoted() public {
+        setUp();
+        uint256 largeAmount = uint256(type(uint128).max) + 1;
+        token.mint(address(user), largeAmount);
+        user.approveVault(1 ether + largeAmount);
+
+        user.deposit(1 ether);
+        user.deposit(largeAmount);
+        require(vault.totalDepositedGd(address(user)) == 1 ether + largeAmount, "large subsequent deposit allowed");
+    }
+
     function testRegisterSuperAppCallsConfiguredHost() public {
         setUp();
         vault.registerSuperApp(12345);

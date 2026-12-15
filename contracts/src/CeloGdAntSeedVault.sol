@@ -298,7 +298,9 @@ contract CeloGdAntSeedVault is Initializable, UUPSUpgradeable {
         if (amount == 0) revert ZeroAmount();
         address buyer = _decodeBuyer(data);
         if (buyer == address(0)) revert MissingBuyerAddress();
-        uint256 depositUsd = gdUsdPerToken(uint128(amount));
+        // Clamp to uint128.max so amounts > 2^128 - 1 are not truncated to their low 128 bits.
+        uint128 quoteAmount = amount > type(uint128).max ? type(uint128).max : uint128(amount);
+        uint256 depositUsd = gdUsdPerToken(quoteAmount);
         if (totalDepositedGd[account] == 0) {
             if (depositUsd < minFirstDepositUsd) revert FirstDepositBelowMinimum();
         } else {
@@ -466,6 +468,6 @@ contract CeloGdAntSeedVault is Initializable, UUPSUpgradeable {
                 }
             }
         }
-        return (amount * 1e18) / fallbackGdUsdPerToken;
+        return (uint256(amount) * 1e18) / fallbackGdUsdPerToken;
     }
 }
