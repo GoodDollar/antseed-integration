@@ -388,3 +388,46 @@ test("fetchStreamMetrics uses keyset pagination on id_gt and handles missing str
     globalThis.fetch = originalFetch;
   }
 });
+
+test("runAnalyticsAggregation passes BLOCKSCOUT_API_KEY as apikey query param when set", { concurrency: false }, async () => {
+  const now = new Date("2026-07-24T12:00:00.000Z");
+  const dayStartUnix = Math.floor(new Date("2026-07-24T00:00:00.000Z").getTime() / 1000);
+  const dayEndUnix = dayStartUnix + 24 * 60 * 60 - 1;
+  const baseMock = buildOfflineAnalyticsFetchMock({ dayStartUnix, dayEndUnix, streamPeriods: [] });
+  const originalFetch = globalThis.fetch;
+
+  try {
+    for (const [apiKey, expected] of [
+      ["test-blockscout-key", "test-blockscout-key"],
+      ["   ", null],
+      [undefined, null]
+    ] as const) {
+      const seenUrls: URL[] = [];
+      globalThis.fetch = (async (urlInput: string | URL | Request, init?: RequestInit) => {
+        const url = typeof urlInput === "string" ? new URL(urlInput) : urlInput instanceof URL ? urlInput : new URL(urlInput.url);
+        if (url.host === "celo.blockscout.test") {
+          seenUrls.push(url);
+        }
+        return baseMock(urlInput, init);
+      }) as typeof fetch;
+
+      await runAnalyticsAggregation(
+        env({
+          CELO_VAULT_ADDRESS: "0x4Dd0136b9aabD5823cf0F65d89e8fB882C660885",
+          CELO_BLOCKSCOUT_API_URL: "https://celo.blockscout.test/api",
+          BLOCKSCOUT_API_KEY: apiKey
+        }),
+        now
+      );
+
+      assert.equal(seenUrls.length, 2);
+      for (const seen of seenUrls) {
+        assert.equal(seen.searchParams.get("module"), "block");
+        assert.equal(seen.searchParams.get("action"), "getblocknobytime");
+        assert.equal(seen.searchParams.get("apikey"), expected);
+      }
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

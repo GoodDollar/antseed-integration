@@ -75,6 +75,7 @@ type AnalyticsConfig = {
   reportFailure: FailureReporter;
   celoBlockscoutUrl: string;
   baseBlockscoutUrl: string;
+  blockscoutApiKey?: string;
   celoVaultAddress?: string;
   baseChannelsAddress: string;
   celoSuperTokenAddress?: string;
@@ -325,6 +326,7 @@ function analyticsConfigFromEnv(env: Env): AnalyticsConfig {
     reportFailure: (details) => notifySlackOnFailure(env, details),
     celoBlockscoutUrl: env.CELO_BLOCKSCOUT_API_URL ?? "https://celo.blockscout.com/api",
     baseBlockscoutUrl: env.BASE_BLOCKSCOUT_API_URL ?? "https://base.blockscout.com/api",
+    blockscoutApiKey: env.BLOCKSCOUT_API_KEY?.trim() || undefined,
     celoVaultAddress: env.CELO_VAULT_ADDRESS,
     baseChannelsAddress: (env.ANTSEED_CHANNELS_ADDRESS ?? "0xba66d3b4fbcf472f6f11d6f9f96aace96516f09d").toLowerCase(),
     celoSuperTokenAddress: env.CELO_GD_SUPERTOKEN_ADDRESS?.toLowerCase(),
@@ -392,7 +394,7 @@ async function collectCeloDayMetrics(
     };
   }
 
-  const range = await getExplorerBlockRange(cfg.celoBlockscoutUrl, dayWindow);
+  const range = await getExplorerBlockRange(cfg.celoBlockscoutUrl, dayWindow, cfg.blockscoutApiKey);
 
   const logs = await fetchLogsByRange(client, {
     address: cfg.celoVaultAddress as Address,
@@ -795,9 +797,9 @@ function sanitizeRpcUrls(urls: string[]): string[] {
   return [...deduped];
 }
 
-async function getExplorerBlockRange(apiUrl: string, dayWindow: UtcDayWindow): Promise<{ fromBlock: number; toBlock: number }> {
-  const fromBlock = await getBlockByTimestamp(apiUrl, dayWindow.startUnix, "after");
-  const toBlock = await getBlockByTimestamp(apiUrl, dayWindow.endUnix, "before");
+async function getExplorerBlockRange(apiUrl: string, dayWindow: UtcDayWindow, apiKey?: string): Promise<{ fromBlock: number; toBlock: number }> {
+  const fromBlock = await getBlockByTimestamp(apiUrl, dayWindow.startUnix, "after", apiKey);
+  const toBlock = await getBlockByTimestamp(apiUrl, dayWindow.endUnix, "before", apiKey);
   return {
     fromBlock,
     toBlock: toBlock >= fromBlock ? toBlock : fromBlock
@@ -874,12 +876,15 @@ async function getBlockByTimestampViem(client: PublicClient, timestamp: number, 
   return best;
 }
 
-async function getBlockByTimestamp(apiUrl: string, timestamp: number, closest: "before" | "after"): Promise<number> {
+async function getBlockByTimestamp(apiUrl: string, timestamp: number, closest: "before" | "after", apiKey?: string): Promise<number> {
   const url = new URL(apiUrl);
   url.searchParams.set("module", "block");
   url.searchParams.set("action", "getblocknobytime");
   url.searchParams.set("timestamp", String(timestamp));
   url.searchParams.set("closest", closest);
+  if (apiKey) {
+    url.searchParams.set("apikey", apiKey);
+  }
 
   const response = await retryWithBackoff(() => fetch(url.href), 3, 300);
   if (!response.ok) {

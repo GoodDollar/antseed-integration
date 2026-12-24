@@ -72,7 +72,8 @@ Optional secrets/config:
 - `STREAMING_BONUS_BPS` - bonus basis points for stream sources, defaults to `2000` (20%).
 - `MIN_GD_STREAMED_FOR_BONUS` - minimum stream amount in G$ to issue stream credits, defaults to `4000`.
 - `CELO_BLOCKSCOUT_API_URL` - Blockscout API URL for Celo logs (defaults to `https://celo.blockscout.com/api`).
-- `BASE_BLOCKSCOUT_API_URL` - Blockscout API URL for Base logs (defaults to `https://base.blockscout.com/api`).
+- `BASE_BLOCKSCOUT_API_URL` - Blockscout API URL for Base logs (defaults to `https://base.blockscout.com/api`; currently unused—Base resolves block ranges via RPC).
+- `BLOCKSCOUT_API_KEY` - optional Blockscout API key applied to Blockscout API requests (sent as the `apikey` query parameter). Set with `wrangler secret put BLOCKSCOUT_API_KEY`.
 - `ANTSEED_CHANNELS_ADDRESS` - Antseed Channels contract address on Base used for AI credit usage metrics.
 
 ## Failure Reporting
