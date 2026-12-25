@@ -64,9 +64,11 @@ test("oracle only reports exceptions caught by the existing fallback handler", a
   cfg.reportFailure = async (details) => {
     failures.push(details);
   };
-  const oracle = new Interface(["function quoteAllAvailablePoolsWithTimePeriod(uint128,address,address,uint32) view returns (uint256,address[])"]);
+  const oracle = new Interface([
+    "function quoteSpecificPoolsWithTimePeriod(uint128,address,address,address[],uint32) view returns (uint256)"
+  ]);
   try {
-    for (const result of ["0x", "0x12", oracle.encodeFunctionResult("quoteAllAvailablePoolsWithTimePeriod", [0n, []])]) {
+    for (const result of ["0x", "0x12", oracle.encodeFunctionResult("quoteSpecificPoolsWithTimePeriod", [0n])]) {
       globalThis.fetch = (async () => Response.json({ result })) as typeof fetch;
       assert.equal(await fetchCurrentGdPrice(cfg), cfg.GD_USD_PRICE);
     }
@@ -216,21 +218,24 @@ test("decodeBuyerFromUserData decodes abi-encoded address from Superfluid userDa
   assert.equal(decodeBuyerFromUserData("0x" + "00".repeat(11) + "01" + buyer.slice(2).toLowerCase()), undefined);
 });
 
-test("fetches GD price from StaticOracle quoteAllAvailablePoolsWithTimePeriod", async () => {
+test("fetches GD price from StaticOracle quoteSpecificPoolsWithTimePeriod using pinned pool", async () => {
   const oracleAbi = new Interface([
-    "function quoteAllAvailablePoolsWithTimePeriod(uint128 baseAmount, address baseToken, address quoteToken, uint32 period) view returns (uint256 quoteAmount, address[] queriedPools)"
+    "function quoteSpecificPoolsWithTimePeriod(uint128 baseAmount, address baseToken, address quoteToken, address[] pools, uint32 period) view returns (uint256 quoteAmount)"
   ]);
   const gdToken = "0x62B8B11039FcfE5aB0C56E502b1C372A3d2a9c7A";
+  const pinnedPool = "0x991f1AA7e0901f9AB3d583846bf5BE0EbACE1d7f";
   const previousFetch = globalThis.fetch;
-  // oracle returns 1154299954649337 cUSD wei for 1 G$ ≈ 0.001154 cUSD
+  // oracle returns 1154299954649337 USD wei for 1 G$ ≈ 0.001154 USD
   const quoteWei = 1154299954649337n;
+  let decodedCall: ReturnType<Interface["decodeFunctionData"]> | undefined;
   globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
     const body = JSON.parse(String(init?.body));
     assert.equal(body.method, "eth_call");
+    decodedCall = oracleAbi.decodeFunctionData("quoteSpecificPoolsWithTimePeriod", body.params[0].data);
     return Response.json({
       jsonrpc: "2.0",
       id: body.id,
-      result: oracleAbi.encodeFunctionResult("quoteAllAvailablePoolsWithTimePeriod", [quoteWei, []])
+      result: oracleAbi.encodeFunctionResult("quoteSpecificPoolsWithTimePeriod", [quoteWei])
     });
   }) as typeof fetch;
 
@@ -239,13 +244,49 @@ test("fetches GD price from StaticOracle quoteAllAvailablePoolsWithTimePeriod", 
       GD_USD_PRICE: 0.001,
       CELO_RPC_URL: "https://celo.example",
       CELO_GD_SUPERTOKEN_ADDRESS: gdToken,
+      CELO_GD_POOL_ADDRESS: pinnedPool,
       MAX_BONUS_CAP_USD: 100_000_000n,
       REGULAR_BONUS_BPS: 1_000n,
       STREAMING_BONUS_BPS: 2_000n,
       MIN_STREAM_BONUS_WEI: 4_000_000_000_000_000_000_000n
     });
+    assert.ok(decodedCall, "expected quoteSpecificPoolsWithTimePeriod eth_call");
+    assert.deepEqual(Array.from(decodedCall[3] as string[]), [pinnedPool]);
     // 1154299954649337 / 1e18 ≈ 0.001154299...
     assert.ok(price > 0.001154 && price < 0.001155, `expected ~0.001154 but got ${price}`);
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
+});
+
+test("falls back and reports failure when oracle price is outside configured sanity bounds", async () => {
+  const oracleAbi = new Interface([
+    "function quoteSpecificPoolsWithTimePeriod(uint128 baseAmount, address baseToken, address quoteToken, address[] pools, uint32 period) view returns (uint256 quoteAmount)"
+  ]);
+  const failures: FailureDetails[] = [];
+  const cfg = configFromEnv({
+    ANTSEED_KV: {} as KVNamespace,
+    CELO_RPC_URL: "https://celo.test",
+    CELO_GD_SUPERTOKEN_ADDRESS: account,
+    GD_USD_PRICE: "0.000115",
+    GD_USD_PRICE_MIN: "0.00001",
+    GD_USD_PRICE_MAX: "0.01"
+  });
+  cfg.reportFailure = async (details) => {
+    failures.push(details);
+  };
+  const previousFetch = globalThis.fetch;
+  try {
+    // Manipulated high price (~1097.23 USD/G$) and dust-low price (0.000001 USD/G$)
+    for (const quoteWei of [1097_236448789687173422n, 1_000_000_000_000n]) {
+      globalThis.fetch = (async () =>
+        Response.json({
+          result: oracleAbi.encodeFunctionResult("quoteSpecificPoolsWithTimePeriod", [quoteWei])
+        })) as typeof fetch;
+      assert.equal(await fetchCurrentGdPrice(cfg), 0.000115);
+    }
+    assert.equal(failures.length, 2);
+    assert.ok(failures.every((f) => f.operation === "celo.oracle.price" && f.recovered));
   } finally {
     globalThis.fetch = previousFetch;
   }

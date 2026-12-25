@@ -11,10 +11,13 @@ const VAULT_EVENTS = new Interface([
 const GOODID_ABI = new Interface(["function getWhitelistedRoot(address account) view returns (address)"]);
 
 const DEFAULT_STATIC_ORACLE_ADDRESS = "0x00851A91a3c4E9a4c1B48df827Bacc1f884bdE28";
-const DEFAULT_CUSD_ADDRESS = "0x765DE816845861e75A25fCA122bb6898B8B1282a";
+const DEFAULT_USD_ADDRESS = "0x4F604735c1cF31399C6E711D5962b2B3E0225AD3";
+const DEFAULT_GD_POOL_ADDRESS = "0x991f1AA7e0901f9AB3d583846bf5BE0EbACE1d7f";
+const DEFAULT_GD_USD_PRICE_MIN = 0.00001;
+const DEFAULT_GD_USD_PRICE_MAX = 0.01;
 
 const STATIC_ORACLE_ABI = new Interface([
-  "function quoteAllAvailablePoolsWithTimePeriod(uint128 baseAmount, address baseToken, address quoteToken, uint32 period) view returns (uint256 quoteAmount, address[] queriedPools)"
+  "function quoteSpecificPoolsWithTimePeriod(uint128 baseAmount, address baseToken, address quoteToken, address[] pools, uint32 period) view returns (uint256 quoteAmount)"
 ]);
 
 export type ParsedCeloVaultEvent =
@@ -131,9 +134,10 @@ export async function fetchCeloVaultEventsForAccount(
 }
 
 /**
- * Fetch the current G$ price in cUSD as a decimal number (e.g. 0.001154).
- * Uses the StaticOracle `quoteAllAvailablePoolsWithTimePeriod` with a 60-second TWAP.
- * Falls back to `cfg.GD_USD_PRICE` if the oracle is unavailable or returns zero.
+ * Fetch the current G$ price in USD as a decimal number (e.g. 0.000111).
+ * Uses the StaticOracle `quoteSpecificPoolsWithTimePeriod` on a pinned Uniswap V3 pool
+ * with a 1-hour TWAP so low-value/manipulated pools on other fee tiers cannot poison the quote.
+ * Falls back to `cfg.GD_USD_PRICE` if the oracle is unavailable, returns non-positive, or is out of bounds.
  */
 export async function fetchCurrentGdPrice(cfg: RuntimeConfig): Promise<number> {
   if (!cfg.CELO_RPC_URL || !cfg.CELO_GD_SUPERTOKEN_ADDRESS) {
@@ -146,11 +150,15 @@ export async function fetchCurrentGdPrice(cfg: RuntimeConfig): Promise<number> {
     return cfg.GD_USD_PRICE;
   }
   const oracleAddress = cfg.CELO_STATIC_ORACLE_ADDRESS ?? DEFAULT_STATIC_ORACLE_ADDRESS;
-  const cusdAddress = cfg.CELO_USD_ADDRESS ?? DEFAULT_CUSD_ADDRESS;
-  const data = STATIC_ORACLE_ABI.encodeFunctionData("quoteAllAvailablePoolsWithTimePeriod", [
+  const usdAddress = cfg.CELO_USD_ADDRESS ?? DEFAULT_USD_ADDRESS;
+  const poolAddress = cfg.CELO_GD_POOL_ADDRESS ?? DEFAULT_GD_POOL_ADDRESS;
+  const minPrice = cfg.GD_USD_PRICE_MIN ?? DEFAULT_GD_USD_PRICE_MIN;
+  const maxPrice = cfg.GD_USD_PRICE_MAX ?? DEFAULT_GD_USD_PRICE_MAX;
+  const data = STATIC_ORACLE_ABI.encodeFunctionData("quoteSpecificPoolsWithTimePeriod", [
     1_000_000_000_000_000_000n,
     cfg.CELO_GD_SUPERTOKEN_ADDRESS,
-    cusdAddress,
+    usdAddress,
+    [poolAddress],
     60 * 60
   ]);
   try {
@@ -159,31 +167,49 @@ export async function fetchCurrentGdPrice(cfg: RuntimeConfig): Promise<number> {
       logWarn("gd.price.fallback", {
         reason: "empty_oracle_result",
         oracleAddress: redactAddress(oracleAddress),
+        poolAddress: redactAddress(poolAddress),
         fallbackPrice: cfg.GD_USD_PRICE
       });
       return cfg.GD_USD_PRICE;
     }
-    const [quoteAmount] = STATIC_ORACLE_ABI.decodeFunctionResult("quoteAllAvailablePoolsWithTimePeriod", result);
+    const [quoteAmount] = STATIC_ORACLE_ABI.decodeFunctionResult("quoteSpecificPoolsWithTimePeriod", result);
     const price = Number(BigInt(quoteAmount.toString())) / 1e18;
-    if (price > 0) {
-      logInfo("gd.price.oracle", {
+    if (!Number.isFinite(price) || price <= 0) {
+      logWarn("gd.price.fallback", {
+        reason: "non_positive_oracle_price",
         oracleAddress: redactAddress(oracleAddress),
-        quoteToken: redactAddress(cusdAddress),
-        price
+        poolAddress: redactAddress(poolAddress),
+        fallbackPrice: cfg.GD_USD_PRICE
       });
-      return price;
+      return cfg.GD_USD_PRICE;
     }
-    logWarn("gd.price.fallback", {
-      reason: "non_positive_oracle_price",
+    if (price < minPrice || price > maxPrice) {
+      const error = new Error(`Oracle G$ price ${price} outside allowed bounds [${minPrice}, ${maxPrice}]`);
+      await cfg.reportFailure?.({ operation: "celo.oracle.price", chain: "celo", recovered: true, error });
+      logWarn("gd.price.fallback", {
+        reason: "oracle_price_out_of_bounds",
+        oracleAddress: redactAddress(oracleAddress),
+        poolAddress: redactAddress(poolAddress),
+        price,
+        minPrice,
+        maxPrice,
+        fallbackPrice: cfg.GD_USD_PRICE
+      });
+      return cfg.GD_USD_PRICE;
+    }
+    logInfo("gd.price.oracle", {
       oracleAddress: redactAddress(oracleAddress),
-      fallbackPrice: cfg.GD_USD_PRICE
+      quoteToken: redactAddress(usdAddress),
+      poolAddress: redactAddress(poolAddress),
+      price
     });
-    return cfg.GD_USD_PRICE;
+    return price;
   } catch (error) {
     await cfg.reportFailure?.({ operation: "celo.oracle.price", chain: "celo", recovered: true, error });
     logWarn("gd.price.fallback", {
       reason: "oracle_call_failed",
       oracleAddress: redactAddress(oracleAddress),
+      poolAddress: redactAddress(poolAddress),
       fallbackPrice: cfg.GD_USD_PRICE,
       message: errorMessage(error)
     });

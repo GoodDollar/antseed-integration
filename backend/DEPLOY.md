@@ -77,10 +77,13 @@ Update the `[vars]` section with production values:
 | `CELO_VAULT_ADDRESS` | `CeloGdAntSeedVault` proxy address on Celo | `0x…` |
 | `CELO_GOODID_ADDRESS` | GoodID root resolver on Celo | `0xC361A6E67822a0EDc17D899227dd9FC50BD62F42` |
 | `CELO_STATIC_ORACLE_ADDRESS` | Celo static price oracle | `0x00851A91a3c4E9a4c1B48df827Bacc1f884bdE28` |
-| `CELO_USD_ADDRESS` | cUSD ERC-20 on Celo | `0x765DE816845861e75A25fCA122bb6898B8B1282a` |
+| `CELO_USD_ADDRESS` | USD quote token ERC-20 on Celo (USDGLO) | `0x4F604735c1cF31399C6E711D5962b2B3E0225AD3` |
+| `CELO_GD_POOL_ADDRESS` | Pinned Uniswap V3 G$/USD pool queried by StaticOracle | `0x991f1AA7e0901f9AB3d583846bf5BE0EbACE1d7f` |
 | `CELO_GD_SUPERTOKEN_ADDRESS` | G$ SuperToken (Superfluid) on Celo | `0x…` |
 | `SUPERFLUID_SUBGRAPH_URL` | Superfluid subgraph endpoint for stream data | `https://…` |
-| `GD_USD_PRICE` | Current G$/cUSD exchange rate (decimal) | `0.001154` |
+| `GD_USD_PRICE` | Fallback G$/USD exchange rate (decimal) | `0.000115` |
+| `GD_USD_PRICE_MIN` | Minimum accepted oracle G$/USD price before fallback | `0.00001` |
+| `GD_USD_PRICE_MAX` | Maximum accepted oracle G$/USD price before fallback | `0.01` |
 | `MAX_BONUS_CAP_USD` | Monthly per-root bonus cap in micro-USD | `100000000` (= $100) |
 
 > **Note:** `GD_USD_PRICE` should be updated whenever the G$ price drifts significantly. A future cron-based price update is planned.
