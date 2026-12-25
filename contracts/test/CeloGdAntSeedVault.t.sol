@@ -189,23 +189,33 @@ contract MockSuperfluidHost {
 
 contract MockStaticOracle {
     uint256 public quoteResult;
+    address public expectedPool;
 
     function setQuoteResult(uint256 value) external {
         quoteResult = value;
     }
 
-    function quoteAllAvailablePoolsWithTimePeriod(
+    function setExpectedPool(address pool) external {
+        expectedPool = pool;
+    }
+
+    function quoteSpecificPoolsWithTimePeriod(
         uint128 baseAmount,
         address,
         address,
+        address[] calldata pools,
         uint32
-    ) external view returns (uint256 quoteAmount, address[] memory queriedPools) {
-        return ((quoteResult * baseAmount) / 1e18, new address[](0));
+    ) external view returns (uint256 quoteAmount) {
+        require(pools.length == 1, "expected single pinned pool");
+        if (expectedPool != address(0)) {
+            require(pools[0] == expectedPool, "unexpected pool");
+        }
+        return (quoteResult * baseAmount) / 1e18;
     }
 }
 
 contract MockRevertingOracle {
-    function quoteAllAvailablePoolsWithTimePeriod(uint128, address, address, uint32) external pure returns (uint256, address[] memory) {
+    function quoteSpecificPoolsWithTimePeriod(uint128, address, address, address[] calldata, uint32) external pure returns (uint256) {
         revert("oracle failure");
     }
 }
@@ -755,9 +765,19 @@ contract CeloGdAntSeedVaultTest {
     function testGdUsdPerTokenReturnsOraclePrice() public {
         setUp();
         MockStaticOracle oracle = new MockStaticOracle();
-        oracle.setQuoteResult(5e17); // 0.5 cUSD per G$
+        oracle.setQuoteResult(5e17); // 0.5 USD per G$
+        oracle.setExpectedPool(vault.DEFAULT_STATIC_ORACLE_POOL());
         vault.setStaticOracleConfig(address(oracle), address(0xCCCC), 0);
-        require(vault.gdUsdPerToken(1e18) == 5e17, "returns oracle quote directly");
+        require(vault.gdUsdPerToken(1e18) == 5e17, "returns oracle quote directly for default pinned pool");
+
+        address customPool = address(0x9999);
+        vault.setStaticOraclePool(customPool);
+        require(vault.staticOraclePool() == customPool, "pinned pool updated");
+        oracle.setExpectedPool(customPool);
+        require(vault.gdUsdPerToken(1e18) == 5e17, "queries updated pinned pool");
+
+        (bool ok, ) = address(vault).call(abi.encodeWithSignature("setStaticOraclePool(address)", address(0)));
+        require(!ok, "zero pool rejected");
     }
 
     function testGdUsdPerTokenFallsBackWhenOracleReturnsZero() public {

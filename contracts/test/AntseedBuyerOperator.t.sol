@@ -1414,6 +1414,82 @@ contract AntseedBuyerOperatorTest {
         require(channels.requestCloseCalls() == 1, "requestClose forwarded");
         require(operator.usedNonces(buyerAddr) == 1, "nonce consumed");
     }
+
+    // ─── adminReclaimDeposit ───
+
+    function testAdminReclaimDepositRecoversErroneousFundsDuringLockAndKeepsAccountingConsistent() public {
+        setUp();
+        usdc.mint(address(operator), 500_000_000);
+        operator.acceptBuyerOperator(buyer, 1, "");
+        operator.depositForWithId(buyer, 499_144_372, 0, "bad-oracle-tx");
+
+        // Still inside the 14-day lock, owner can reclaim principal back into the operator contract.
+        operator.adminReclaimDeposit(buyer, 499_144_322, 0, address(operator));
+
+        require(deposits.available(buyer) == 50, "real credit left in deposits");
+        require(operator.principalRemaining(buyer) == 50, "principal remaining updated");
+        require(operator.totalPrincipalWithdrawn(buyer) == 499_144_322, "reclaimed principal tracked");
+        require(operator.lastAccountedBalance(buyer) == 50, "accounted balance updated");
+        require(usdc.balanceOf(address(operator)) == 500_000_000 - 50, "USDC returned to operator");
+
+        // Reclaiming to an external recipient transfers USDC out.
+        operator.adminReclaimDeposit(buyer, 50, 0, recipient);
+        require(deposits.available(buyer) == 0, "deposits emptied");
+        require(operator.principalRemaining(buyer) == 0, "principal cleared");
+        require(usdc.balanceOf(recipient) == 50, "recipient paid");
+    }
+
+    function testAdminReclaimDepositReclaimsBonusAndClampsEarnedBonus() public {
+        setUp();
+        usdc.mint(address(operator), 20_000_000);
+        operator.acceptBuyerOperator(buyer, 1, "");
+        operator.depositFor(buyer, 10_000_000, 2_000_000);
+        deposits.consume(buyer, 5_000_000); // vests 1_000_000 bonus
+
+        operator.adminReclaimDeposit(buyer, 5_000_000, 1_500_000, recipient);
+
+        require(operator.principalRemaining(buyer) == 0, "principal cleared");
+        require(operator.bonusRemaining(buyer) == 500_000, "bonus reduced");
+        require(operator.earnedBonus(buyer) == 500_000, "earned bonus clamped to remaining bonus");
+        require(operator.totalBonusWithdrawn(buyer) == 1_500_000, "bonus withdrawal tracked");
+        require(usdc.balanceOf(recipient) == 6_500_000, "recipient received principal + bonus");
+    }
+
+    function testAdminReclaimDepositEnforcesOnlyOwnerAndBounds() public {
+        setUp();
+        usdc.mint(address(operator), 20_000_000);
+        operator.acceptBuyerOperator(buyer, 1, "");
+        operator.depositFor(buyer, 10_000_000, 1_000_000);
+
+        // Non-owner (even admin) cannot reclaim.
+        AdminActor adminActor = new AdminActor(operator);
+        operator.transferAdmin(address(adminActor));
+        (bool ok, ) = address(adminActor).call(
+            abi.encodeWithSignature("callAdminReclaimDeposit(address,uint256,uint256,address)", buyer, uint256(1_000_000), uint256(0), recipient)
+        );
+        require(!ok, "non-owner admin rejected");
+
+        // Zero amount / zero addresses / excess amounts revert.
+        (ok, ) = address(operator).call(abi.encodeCall(AntseedBuyerOperator.adminReclaimDeposit, (buyer, 0, 0, recipient)));
+        require(!ok, "zero total rejected");
+
+        (ok, ) = address(operator).call(abi.encodeCall(AntseedBuyerOperator.adminReclaimDeposit, (address(0), 1, 0, recipient)));
+        require(!ok, "zero buyer rejected");
+
+        (ok, ) = address(operator).call(abi.encodeCall(AntseedBuyerOperator.adminReclaimDeposit, (buyer, 1, 0, address(0))));
+        require(!ok, "zero recipient rejected");
+
+        (ok, ) = address(operator).call(abi.encodeCall(AntseedBuyerOperator.adminReclaimDeposit, (buyer, 10_000_001, 0, recipient)));
+        require(!ok, "excess principal rejected");
+
+        (ok, ) = address(operator).call(abi.encodeCall(AntseedBuyerOperator.adminReclaimDeposit, (buyer, 0, 1_000_001, recipient)));
+        require(!ok, "excess bonus rejected");
+
+        // Reserved funds cannot be reclaimed while unavailable.
+        deposits.reserve(buyer, 8_000_000);
+        (ok, ) = address(operator).call(abi.encodeCall(AntseedBuyerOperator.adminReclaimDeposit, (buyer, 4_000_000, 0, recipient)));
+        require(!ok, "unavailable reserved funds rejected");
+    }
 }
 
 /// @dev Helper that forwards calls as a separate msg.sender so tests can simulate
@@ -1443,6 +1519,10 @@ contract AdminActor {
 
     function callSweepToken(address token_, address recipient_, uint256 amount) external {
         operator.sweepToken(token_, recipient_, amount);
+    }
+
+    function callAdminReclaimDeposit(address buyer_, uint256 principalAmount, uint256 bonusAmount, address recipient_) external {
+        operator.adminReclaimDeposit(buyer_, principalAmount, bonusAmount, recipient_);
     }
 
     function callApproveCurrentDeposits() external {

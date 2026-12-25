@@ -41,12 +41,13 @@ interface IConstantFlowAgreementV1Like {
 }
 
 interface IStaticOracleLike {
-    function quoteAllAvailablePoolsWithTimePeriod(
+    function quoteSpecificPoolsWithTimePeriod(
         uint128 baseAmount,
         address baseToken,
         address quoteToken,
+        address[] calldata pools,
         uint32 period
-    ) external view returns (uint256 quoteAmount, address[] memory queriedPools);
+    ) external view returns (uint256 quoteAmount);
 }
 
 /// @title CeloGdAntSeedVault
@@ -83,20 +84,26 @@ contract CeloGdAntSeedVault is Initializable, UUPSUpgradeable {
     /// @notice G$ wei that equal 1 USD (18 decimals); used by `gdUsdPerToken` only when the oracle is unavailable.
     uint256 public fallbackGdUsdPerToken;
 
+    /// @notice Default pinned Uniswap V3 0.05% USDGLO/G$ pool on Celo.
+    address public constant DEFAULT_STATIC_ORACLE_POOL = 0x991f1AA7e0901f9AB3d583846bf5BE0EbACE1d7f;
+
     /// @notice Lifetime G$ deposited per account through the deposit paths (not streams).
     mapping(address => uint256) public totalDepositedGd;
     mapping(address => int96) private _unused_streamFlowRate;
     mapping(address => uint256) private _unused_streamMonthlyGdAmount;
     /// @notice AntSeed buyer account funded when stream credits are settled for each sender.
     mapping(address => address) public streamBuyer;
-    /// @notice cUSD quote token address used by the static oracle.
+    /// @notice USD quote token address used by the static oracle.
     address public staticOracleCusd;
+    /// @notice Pinned Uniswap V3 pool address queried on `staticOracle` via `quoteSpecificPoolsWithTimePeriod`.
+    address public staticOraclePool;
 
-    uint256[49] private __gap;
+    uint256[48] private __gap;
 
     event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
     event SuperfluidConfigUpdated(address indexed host, address indexed cfaV1);
     event StaticOracleUpdated(address indexed staticOracle, address indexed staticOracleCusd);
+    event StaticOraclePoolUpdated(address indexed staticOraclePool);
     event MinimumsUpdated(uint256 minFirstDepositUsd, uint256 minMonthlyStreamUsd, uint256 fallbackGdUsdPerToken);
     event TokenSwept(address indexed token, address indexed recipient, uint256 amount);
     /// @dev `buyer` is the AntSeed buyer account to credit, decoded from the `data` payload (abi.encode(buyerAddress)).
@@ -138,7 +145,8 @@ contract CeloGdAntSeedVault is Initializable, UUPSUpgradeable {
         minFirstDepositUsd = 1e18; // 1$
         minMonthlyStreamUsd = 1e18; // 1$
         staticOracle = address(0x00851A91a3c4E9a4c1B48df827Bacc1f884bdE28); // Celo Static Oracle
-        staticOracleCusd = address(0x765DE816845861e75A25fCA122bb6898B8B1282a); // cUSD
+        staticOracleCusd = address(0x4F604735c1cF31399C6E711D5962b2B3E0225AD3); // USDGLO
+        staticOraclePool = DEFAULT_STATIC_ORACLE_POOL;
         fallbackGdUsdPerToken = 9000e18; // 1$ = 9000 G$ (0.0001111 USD per G$)
 
         emit OwnershipTransferred(address(0), owner_);
@@ -166,6 +174,13 @@ contract CeloGdAntSeedVault is Initializable, UUPSUpgradeable {
         if (fallbackGdUsdPerToken_ > 0) fallbackGdUsdPerToken = fallbackGdUsdPerToken_;
         emit StaticOracleUpdated(staticOracle_, staticOracleCusd_);
         emit MinimumsUpdated(minFirstDepositUsd, minMonthlyStreamUsd, fallbackGdUsdPerToken);
+    }
+
+    /// @notice Sets the pinned Uniswap V3 pool queried on `staticOracle` for G$/USD TWAP quotes.
+    function setStaticOraclePool(address staticOraclePool_) external onlyOwner {
+        if (staticOraclePool_ == address(0)) revert ZeroAddress();
+        staticOraclePool = staticOraclePool_;
+        emit StaticOraclePoolUpdated(staticOraclePool_);
     }
 
     function setMinimumUsdThresholds(uint256 minFirstDepositUsd_, uint256 minMonthlyStreamUsd_) external onlyOwner {
@@ -443,18 +458,23 @@ contract CeloGdAntSeedVault is Initializable, UUPSUpgradeable {
     }
 
     /// @notice Returns the USD value (18 decimals, same unit as `minFirstDepositUsd`) of `amount` G$ wei.
-    /// @dev Despite the name this is a value quote, not a unit price. Uses the 60s TWAP from the static oracle
+    /// @dev Despite the name this is a value quote, not a unit price. Uses the 1-hour TWAP from the static oracle
+    ///      on the pinned pool (`staticOraclePool`, defaulting to `DEFAULT_STATIC_ORACLE_POOL` after UUPS upgrade)
     ///      when configured and non-zero, otherwise `amount * 1e18 / fallbackGdUsdPerToken`.
     function gdUsdPerToken(uint128 amount) public view returns (uint256) {
         address oracle = staticOracle;
         address cusd = staticOracleCusd;
-        if (oracle != address(0) && cusd != address(0)) {
+        address pool = staticOraclePool == address(0) ? DEFAULT_STATIC_ORACLE_POOL : staticOraclePool;
+        if (oracle != address(0) && cusd != address(0) && pool != address(0)) {
+            address[] memory pools = new address[](1);
+            pools[0] = pool;
             (bool ok, bytes memory data) = oracle.staticcall(
                 abi.encodeWithSelector(
-                    IStaticOracleLike.quoteAllAvailablePoolsWithTimePeriod.selector,
+                    IStaticOracleLike.quoteSpecificPoolsWithTimePeriod.selector,
                     uint128(amount),
                     address(gdToken),
                     cusd,
+                    pools,
                     uint32(60 * 60)
                 )
             );

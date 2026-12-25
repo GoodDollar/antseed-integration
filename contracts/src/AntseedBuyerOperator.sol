@@ -61,6 +61,7 @@ contract AntseedBuyerOperator is Initializable, UUPSUpgradeable {
     event BuyerDepositWithdrawn(address indexed buyer, address indexed recipient, uint256 amount);
     event BuyerPrincipalWithdrawn(address indexed buyer, address indexed recipient, uint256 amount);
     event BuyerBonusWithdrawn(address indexed buyer, uint256 amount);
+    event BuyerDepositReclaimed(address indexed buyer, address indexed recipient, uint256 principal, uint256 bonus);
     event BuyerOperatorRevoked(address indexed buyer);
     event ChannelCloseRequested(bytes32 indexed channelId, address indexed buyer, address indexed caller);
     event ChannelWithdrawn(bytes32 indexed channelId, address indexed buyer, address indexed caller);
@@ -375,6 +376,42 @@ contract AntseedBuyerOperator is Initializable, UUPSUpgradeable {
         if (amount == 0) revert InvalidAmount();
         _safeTransfer(IERC20(token), recipient, amount);
         emit TokenSwept(token, recipient, amount);
+    }
+
+    /// @notice Owner-only emergency reclaim of erroneously funded principal and/or bonus from `AntseedDeposits`.
+    /// @dev Bypasses the buyer signature and 14-day withdrawal lock. Pass `recipient = address(this)` to retain
+    ///      the reclaimed USDC inside the operator contract for future deposits.
+    /// @param buyer The buyer account in `AntseedDeposits` whose available balance is being reclaimed.
+    /// @param principalAmount Principal amount in USDC micro-units to reclaim.
+    /// @param bonusAmount Bonus amount in USDC micro-units to reclaim.
+    /// @param recipient Address to receive the reclaimed USDC (may be `address(this)`).
+    function adminReclaimDeposit(
+        address buyer,
+        uint256 principalAmount,
+        uint256 bonusAmount,
+        address recipient
+    ) external nonReentrant onlyOwner {
+        if (buyer == address(0) || recipient == address(0)) revert InvalidAddress();
+        uint256 total = principalAmount + bonusAmount;
+        if (total == 0) revert InvalidAmount();
+
+        _requireDepositsOperator(buyer);
+        (uint256 principal, uint256 bonus, uint256 earned, uint256 available) = _accountForUsage(buyer);
+        if (principalAmount > principal || bonusAmount > bonus || total > available) revert InsufficientPrincipal();
+
+        principalRemaining[buyer] = principal - principalAmount;
+        uint256 newBonus = bonus - bonusAmount;
+        bonusRemaining[buyer] = newBonus;
+        if (earned > newBonus) earnedBonus[buyer] = newBonus;
+        totalPrincipalWithdrawn[buyer] += principalAmount;
+        totalBonusWithdrawn[buyer] += bonusAmount;
+        lastAccountedBalance[buyer] -= total;
+
+        _withdrawFromDeposits(buyer, total);
+        if (recipient != address(this)) {
+            _safeTransfer(usdc, recipient, total);
+        }
+        emit BuyerDepositReclaimed(buyer, recipient, principalAmount, bonusAmount);
     }
 
     function approveCurrentDeposits() external onlyAdmin {
