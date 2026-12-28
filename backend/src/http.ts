@@ -23,7 +23,9 @@ export async function notifySlackOnFailure(env: Pick<Env, "SLACK_WEBHOOK_URL">, 
     if (reportedErrors.has(details.error)) return;
     reportedErrors.add(details.error);
   }
-  const error = details.error as { code?: unknown; name?: unknown; receipt?: { hash?: unknown; status?: unknown } } | undefined;
+  const error = details.error as
+    | { code?: unknown; name?: unknown; message?: unknown; shortMessage?: unknown; cause?: unknown; stack?: unknown; receipt?: { hash?: unknown; status?: unknown } }
+    | undefined;
   const allowedCodes = new Set([
     "CALL_EXCEPTION",
     "NETWORK_ERROR",
@@ -43,12 +45,14 @@ export async function notifySlackOnFailure(env: Pick<Env, "SLACK_WEBHOOK_URL">, 
           ? error.code
           : "OPERATION_FAILED";
   const txHash = details.txHash ?? error?.receipt?.hash;
+  const verboseError = formatVerboseError(details.error);
   const text = [
     "Worker operation failure",
     `operation: ${details.operation.replace(/[^a-zA-Z0-9_./:-]/g, "_").slice(0, 160)}`,
     `chain: ${details.chain ?? "unspecified"}`,
     `outcome: ${details.recovered ? "recovered_with_fallback" : "failed_or_unconfirmed"}`,
     `category: ${category}`,
+    ...verboseError,
     ...(details.request
       ? [
           `method: ${details.request.method}`,
@@ -101,6 +105,58 @@ export async function readRequestBody(request: Pick<Request, "text">): Promise<s
 function truncate(value: string, maxLength: number): string {
   if (value.length <= maxLength) return value;
   return `${value.slice(0, maxLength)}... [truncated]`;
+}
+
+/**
+ * Formats error metadata for Slack alerts while redacting URL query strings and common secret values.
+ */
+function formatVerboseError(value: unknown): string[] {
+  if (value === undefined || value === null) return [];
+  const lines: string[] = [];
+  if (typeof value === "object") {
+    const err = value as {
+      name?: unknown;
+      code?: unknown;
+      message?: unknown;
+      shortMessage?: unknown;
+      cause?: unknown;
+      stack?: unknown;
+    };
+    if (typeof err.name === "string" && err.name.trim()) {
+      lines.push(`errorName: ${sanitizeErrorText(err.name, 120)}`);
+    }
+    if (typeof err.code === "string" || typeof err.code === "number") {
+      lines.push(`errorCode: ${sanitizeErrorText(String(err.code), 120)}`);
+    }
+    const message = typeof err.message === "string" && err.message.trim() ? err.message : typeof err.shortMessage === "string" ? err.shortMessage : undefined;
+    if (message) {
+      lines.push(`error: ${sanitizeErrorText(message, 1000)}`);
+    }
+    if (err.cause !== undefined && err.cause !== null) {
+      const causeText = err.cause instanceof Error ? `${err.cause.name}: ${err.cause.message}` : String(err.cause);
+      if (causeText.trim()) {
+        lines.push(`cause: ${sanitizeErrorText(causeText, 500)}`);
+      }
+    }
+    if (typeof err.stack === "string" && err.stack.trim()) {
+      lines.push(`stack: ${sanitizeErrorText(err.stack, 1500)}`);
+    }
+    return lines;
+  }
+  lines.push(`error: ${sanitizeErrorText(String(value), 1000)}`);
+  return lines;
+}
+
+function sanitizeErrorText(value: string, maxLength: number): string {
+  const redacted = value
+    // Strip URL userinfo (user:pass@) and query strings (?apikey=..., ?signature=...)
+    .replace(/(https?:\/\/)([^/\s:@]+:[^/\s@]+@)/gi, "$1[redacted]@")
+    .replace(/(https?:\/\/[^\s?#]+)\?[^\s#]*/gi, "$1?[redacted]")
+    // Redact common credential / token / signature key-value pairs
+    .replace(/\b(bearer)\s+[a-zA-Z0-9._~+/-]+=*/gi, "$1 [redacted]")
+    .replace(/\b(apikey|api_key|token|secret|signature|password|authorization)=([^\s&,"']+)/gi, "$1=[redacted]")
+    .replace(/\b(apikey|api_key|token|secret|signature|password|authorization)\s*:\s*([^\s,"']+)/gi, "$1: [redacted]");
+  return truncate(redacted, maxLength);
 }
 
 export function json(body: unknown, status = 200): Response {

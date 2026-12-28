@@ -521,7 +521,7 @@ test("request exceptions send slack webhook with the request body", { concurrenc
   }
 });
 
-test("operational failure reports are deduplicated and omit remote secrets", { concurrency: false }, async () => {
+test("operational failure reports are deduplicated and include redacted error details", { concurrency: false }, async () => {
   const originalFetch = globalThis.fetch;
   const messages: string[] = [];
   try {
@@ -529,14 +529,22 @@ test("operational failure reports are deduplicated and omit remote secrets", { c
       messages.push(JSON.parse(String(init?.body)).text);
       return new Response("ok");
     }) as typeof fetch;
-    const error = Object.assign(new Error("https://rpc.test/secret?signature=private"), { code: "CALL_EXCEPTION" });
+    const error = Object.assign(new Error("RPC failed at https://rpc.test/secret?signature=private&apikey=abc123"), {
+      code: "CALL_EXCEPTION",
+      cause: new Error("Explorer HTTP 403")
+    });
     const details = { operation: "funding.deposit", chain: "base" as const, error };
     const testEnv = env({ SLACK_WEBHOOK_URL: "https://slack.test" });
     await notifySlackOnFailure(testEnv, details);
     await notifySlackOnFailure(testEnv, details);
     assert.equal(messages.length, 1);
     assert.match(messages[0], /category: CALL_EXCEPTION/);
-    assert.doesNotMatch(messages[0], /secret|signature|private|rpc.test/);
+    assert.match(messages[0], /errorName: Error/);
+    assert.match(messages[0], /errorCode: CALL_EXCEPTION/);
+    assert.match(messages[0], /error: RPC failed at https:\/\/rpc\.test\/secret\?\[redacted\]/);
+    assert.match(messages[0], /cause: Error: Explorer HTTP 403/);
+    assert.match(messages[0], /stack: /);
+    assert.doesNotMatch(messages[0], /private|abc123/);
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -579,7 +587,7 @@ test("HTTP deposit funding failures notify Slack despite a successful ingestion 
     assert.match(messages[0], /funding.deposit/);
     assert.match(messages[0], /TIMEOUT/);
     for (const message of messages) assert.match(message, new RegExp(`body: \\{"txHash":"${txHash}"\\}`));
-    assert.doesNotMatch(messages[0], /private upstream payload/);
+    assert.match(messages[0], /error: private upstream payload/);
   } finally {
     AntSeedFundingVaultClient.prototype.depositForBuyerWithId = originalDeposit;
     globalThis.fetch = originalFetch;
@@ -1969,7 +1977,7 @@ test("fundCredit reports a caught blockchain failure and preserves failed fundin
     assert.match(calls[0], /operation: funding.deposit/);
     assert.match(calls[0], /category: CALL_EXCEPTION/);
     assert.match(calls[0], new RegExp(entry.id));
-    assert.doesNotMatch(calls[0], /secret RPC details/);
+    assert.match(calls[0], /error: transaction reverted: secret RPC details/);
     await cfg.reportFailure?.({ operation: "outer.handler", error });
     assert.equal(calls.length, 1);
     assert.equal((await store.getGdCredits(entry.account))[0].fundingStatus, "failed");

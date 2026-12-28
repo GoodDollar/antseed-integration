@@ -324,8 +324,8 @@ export class KVAnalyticsStore {
 function analyticsConfigFromEnv(env: Env): AnalyticsConfig {
   return {
     reportFailure: (details) => notifySlackOnFailure(env, details),
-    celoBlockscoutUrl: env.CELO_BLOCKSCOUT_API_URL ?? "https://celo.blockscout.com/api",
-    baseBlockscoutUrl: env.BASE_BLOCKSCOUT_API_URL ?? "https://base.blockscout.com/api",
+    celoBlockscoutUrl: env.CELO_BLOCKSCOUT_API_URL ?? "https://api.blockscout.com/42220/api",
+    baseBlockscoutUrl: env.BASE_BLOCKSCOUT_API_URL ?? "https://api.blockscout.com/8453/api",
     blockscoutApiKey: env.BLOCKSCOUT_API_KEY?.trim() || undefined,
     celoVaultAddress: env.CELO_VAULT_ADDRESS,
     baseChannelsAddress: (env.ANTSEED_CHANNELS_ADDRESS ?? "0xba66d3b4fbcf472f6f11d6f9f96aace96516f09d").toLowerCase(),

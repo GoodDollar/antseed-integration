@@ -71,8 +71,8 @@ Optional secrets/config:
 - `REGULAR_BONUS_BPS` - bonus basis points for deposits/non-stream sources, defaults to `1000` (10%).
 - `STREAMING_BONUS_BPS` - bonus basis points for stream sources, defaults to `2000` (20%).
 - `MIN_GD_STREAMED_FOR_BONUS` - minimum stream amount in G$ to issue stream credits, defaults to `4000`.
-- `CELO_BLOCKSCOUT_API_URL` - Blockscout API URL for Celo logs (defaults to `https://celo.blockscout.com/api`).
-- `BASE_BLOCKSCOUT_API_URL` - Blockscout API URL for Base logs (defaults to `https://base.blockscout.com/api`; currently unused—Base resolves block ranges via RPC).
+- `CELO_BLOCKSCOUT_API_URL` - Blockscout API URL for Celo logs (defaults to `https://api.blockscout.com/42220/api`).
+- `BASE_BLOCKSCOUT_API_URL` - Blockscout API URL for Base logs (defaults to `https://api.blockscout.com/8453/api`; currently unused—Base resolves block ranges via RPC).
 - `BLOCKSCOUT_API_KEY` - optional Blockscout API key applied to Blockscout API requests (sent as the `apikey` query parameter). Set with `wrangler secret put BLOCKSCOUT_API_KEY`.
 - `ANTSEED_CHANNELS_ADDRESS` - Antseed Channels contract address on Base used for AI credit usage metrics.
 
@@ -82,7 +82,7 @@ With `SLACK_WEBHOOK_URL` configured, the Worker reports caught Base funding fail
 
 Exceptions caught by the existing oracle, subgraph, and analytics RPC-discovery handlers are also reported. Recovered exceptions are labeled `recovered_with_fallback`, not as confirmed transaction failures. No new parsing or validation rules are added for reporting: skipped malformed events, empty oracle results, non-positive oracle quotes, empty GoodID returns, and empty RPC-discovery results retain their prior behavior without alerts. Legitimate empty scans, unverified GoodID roots, missing operator consent, stream cooldowns, and duplicate deposit recovery do not generate alerts.
 
-Notifications contain operation, chain when known, outcome, an allowlisted error category, and validated credit entry/buyer/transaction identifiers when available. HTTP exception and funding-failure notifications also include the request method, full path, and body (truncated to 3,000 characters, as before). Request bodies may contain sensitive fields such as signatures, so restrict access to the Slack destination. Arbitrary remote error payloads are not forwarded. Propagated errors are deduplicated by error identity so nested handlers do not alert again. Separate funding attempts can each alert.
+Notifications contain operation, chain when known, outcome, an allowlisted error category, error details (`errorName`, `errorCode`, `error`, `cause`, and truncated `stack` when available), and validated credit entry/buyer/transaction identifiers when available. Error text redacts URL userinfo, query strings, and common credential/token/signature key-value pairs. HTTP exception and funding-failure notifications also include the request method, full path, and body (truncated to 3,000 characters, as before). Request bodies and error messages may contain sensitive fields, so restrict access to the Slack destination. Propagated errors are deduplicated by error identity so nested handlers do not alert again. Separate funding attempts can each alert.
 
 Delivery is best effort with a five-second timeout. Failed webhook delivery is logged without recursion or a retry queue. A confirmation timeout is not proof of an on-chain revert. Wallet-only failures and user cancellations that never reach the Worker are not observable here.
 
