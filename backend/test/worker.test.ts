@@ -1794,6 +1794,132 @@ test("funding client reconciles a submitted deposit through the contract id", as
   assert.equal(idChecks, 2);
 });
 
+test("funding client reconciles duplicate or late-confirmed deposit on failure without throwing", async () => {
+  const client = new AntSeedFundingVaultClient(configFromEnv(env()));
+  let idChecks = 0;
+  (client as unknown as { contract: unknown }).contract = {
+    async usedDepositIds() {
+      idChecks += 1;
+      return idChecks > 1;
+    },
+    async depositForWithId() {
+      throw new Error("DuplicateDepositId");
+    }
+  };
+
+  const result = await client.depositForBuyerWithId("0x0000000000000000000000000000000000000abc", 1_000_000n, 0n, "deposit:dup-race", false);
+
+  assert.equal(result.enabled, true);
+  assert.equal(result.alreadyFunded, true);
+  assert.equal(idChecks, 2);
+});
+
+test("retryFailedDeposits reconciles already-funded deposit before recalculating or alerting", async () => {
+  const account = "0x0000000000000000000000000000000000000abc";
+  const store = new KVCreditStore(new MemoryKV() as never);
+  const entry = await store.recordGdCredit({
+    id: `0x${"a".repeat(64)}:1`,
+    account,
+    source: "deposit",
+    gdAmountWei: 10n ** 18n,
+    isVerified: false,
+    gdPrice: 1,
+    maxBonusCapUsd: 0n,
+    regularBonusBps: 0n,
+    streamingBonusBps: 0n
+  });
+  const submittedTxHash = `0x${"b".repeat(64)}`;
+  await store.markFundingResult(entry, { funded: false, txHash: submittedTxHash, error: "confirmation timed out" });
+
+  const originalPrincipalUsd = entry.principalUsd;
+  let depositCalled = false;
+  const alerts: unknown[] = [];
+  const vault = {
+    enabled: true,
+    async isDepositUsed(id: string) {
+      assert.equal(id, entry.id);
+      return true;
+    },
+    async depositForBuyerWithId() {
+      depositCalled = true;
+      throw new Error("should not be called");
+    }
+  };
+  const cfg = configFromEnv(env({ GD_USD_PRICE: "2" }));
+  const summary = await retryFailedDeposits(
+    store,
+    vault as never,
+    async (details) => {
+      alerts.push(details);
+    },
+    cfg
+  );
+
+  assert.deepEqual(summary, { found: 1, retried: 1, funded: 1, failed: 0 });
+  assert.equal(depositCalled, false);
+  assert.equal(alerts.length, 0);
+  const updated = await store.getGdCredit(entry.id);
+  assert.equal(updated?.fundingStatus, "funded");
+  assert.equal(updated?.fundingTxHash, submittedTxHash);
+  assert.equal(updated?.principalUsd, originalPrincipalUsd);
+});
+
+test("below-minimum skipped deposit is removed from retry queue and not retried by cron", async () => {
+  const account = "0x0000000000000000000000000000000000000abc";
+  const store = new KVCreditStore(new MemoryKV() as never);
+  const entry = await store.recordGdCredit({
+    id: `0x${"c".repeat(64)}:1`,
+    account,
+    source: "deposit",
+    gdAmountWei: 10n ** 18n,
+    isVerified: false,
+    gdPrice: 0.000115,
+    maxBonusCapUsd: 0n,
+    regularBonusBps: 0n,
+    streamingBonusBps: 0n
+  });
+  // Simulate an older entry already sitting in failRecords before this fix.
+  await store.markFundingResult(entry, { funded: false, error: "previous failure" });
+  assert.equal((await store.getFailedDeposits()).length, 1);
+
+  let depositAttempts = 0;
+  const alerts: unknown[] = [];
+  const vault = {
+    enabled: true,
+    async isDepositUsed() {
+      return false;
+    },
+    async depositForBuyerWithId() {
+      depositAttempts += 1;
+      return {
+        enabled: true,
+        buyer: account,
+        amountUsd: entry.totalCreditUsd,
+        skipped: true,
+        skipReason: "Buyer has zero AntSeed balance; total deposit 115 is below minimum 1000000 micro-USD"
+      };
+    }
+  };
+  const cfg = configFromEnv(env());
+  const reportFailure = async (details: unknown) => {
+    alerts.push(details);
+  };
+
+  const firstRun = await retryFailedDeposits(store, vault as never, reportFailure, cfg);
+  assert.deepEqual(firstRun, { found: 1, retried: 1, funded: 0, failed: 1 });
+  assert.equal(depositAttempts, 1);
+  assert.equal(alerts.length, 0);
+  assert.equal((await store.getFailedDeposits()).length, 0);
+
+  const secondRun = await retryFailedDeposits(store, vault as never, reportFailure, cfg);
+  assert.deepEqual(secondRun, { found: 0, retried: 0, funded: 0, failed: 0 });
+  assert.equal(depositAttempts, 1);
+  assert.equal(alerts.length, 0);
+  const updated = await store.getGdCredit(entry.id);
+  assert.equal(updated?.fundingStatus, "failed");
+  assert.match(updated?.fundingError ?? "", /below minimum/);
+});
+
 test("funding client resends transactions with no receipt or a reverted receipt", async (context) => {
   const scenarios = [
     { name: "missing receipt", firstReceipt: null },

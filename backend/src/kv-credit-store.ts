@@ -182,7 +182,15 @@ export class KVCreditStore {
 
   async markFundingResult(
     entry: GdCreditEntry,
-    result: { funded: boolean; id?: string; txHash?: string; error?: string; credited?: boolean }
+    result: {
+      funded: boolean;
+      id?: string;
+      txHash?: string;
+      error?: string;
+      credited?: boolean;
+      retryable?: boolean;
+      deferFailedDepositRecordUpdate?: (entryId: string, shouldContain: boolean) => void;
+    }
   ): Promise<GdCreditEntry> {
     // Re-read: a concurrent request for the same id may have settled it while this one was funding,
     // and its result must not be overwritten (funded -> failed) or counted twice.
@@ -207,7 +215,12 @@ export class KVCreditStore {
     entry.fundingError = result.error;
     await this.putJson(`${GD_CREDIT_PREFIX}${entry.id}`, entry);
     if (entry.source === "deposit") {
-      await this.updateFailedDepositRecords(entry.id, !result.funded);
+      const shouldContain = !result.funded && result.retryable !== false;
+      if (result.deferFailedDepositRecordUpdate) {
+        result.deferFailedDepositRecordUpdate(entry.id, shouldContain);
+      } else {
+        await this.updateFailedDepositRecords(entry.id, shouldContain);
+      }
     }
 
     // `funded` and `failed` both end this attempt (a failed stream window is retried only through
@@ -263,7 +276,11 @@ export class KVCreditStore {
    * recognised as already funded rather than paid twice.
    */
   /** Recalculate stored USD amounts when a failed entry is retried. */
-  async recalculateFundingAmounts(entry: GdCreditEntry, cfg: RuntimeConfig): Promise<GdCreditEntry> {
+  async recalculateFundingAmounts(
+    entry: GdCreditEntry,
+    cfg: RuntimeConfig,
+    options?: { writeEntry?: boolean }
+  ): Promise<GdCreditEntry> {
     const gdAmountWei = BigInt(entry.gdAmountWei);
     const isVerified = entry.isVerified ?? BigInt(entry.bonusUsd) > 0n;
     const recalculated = calculateCreditWithBonus(
@@ -298,9 +315,14 @@ export class KVCreditStore {
       isVerified
     };
 
-    await this.putJson(`${GD_CREDIT_PREFIX}${entry.id}`, next);
-    const key = `${MONTHLY_BONUS_PREFIX}${entry.rootAccount}:${month}`;
-    await this.putJson(key, (monthlyBonusUsedExcludingEntry + effectiveBonusUsd).toString());
+    if (options?.writeEntry !== false) {
+      await this.putJson(`${GD_CREDIT_PREFIX}${entry.id}`, next);
+    }
+    const nextMonthlyBonusUsed = monthlyBonusUsedExcludingEntry + effectiveBonusUsd;
+    if (nextMonthlyBonusUsed !== monthlyBonusUsed) {
+      const key = `${MONTHLY_BONUS_PREFIX}${entry.rootAccount}:${month}`;
+      await this.putJson(key, nextMonthlyBonusUsed.toString());
+    }
 
     logInfo("kv.funding.recalculated", {
       entryId: entry.id,
@@ -320,7 +342,8 @@ export class KVCreditStore {
     const now = new Date().toISOString();
     const retry: GdCreditEntry = { ...entry, fundingStatus: "pending", fundingError: undefined };
     await this.putJson(`${GD_CREDIT_PREFIX}${entry.id}`, retry);
-    await this.updateFailedDepositRecords(entry.id, entry.source === "deposit");
+    // Do not rewrite `failRecords` here: an already-failed deposit is already tracked there,
+    // and rewriting the shared key on every retry triggers KV's 1 write/sec per-key limit.
     await this.updateUser(entry.account, entry.rootAccount, (current) => ({
       ...current,
       updatedAt: now,
@@ -444,13 +467,23 @@ export class KVCreditStore {
     await this.putJson(key, ids.slice(-500));
   }
 
+  /** Apply batched additions/removals to `failRecords` in at most one KV write. */
+  async applyFailedDepositRecordChanges(changes: Map<string, boolean>): Promise<void> {
+    if (changes.size === 0) return;
+    const ids = (await this.getJson<string[]>(FAILED_DEPOSIT_RECORDS_KEY)) ?? [];
+    const nextIds = ids.filter((id) => changes.get(id) !== false);
+    for (const [id, shouldContain] of changes) {
+      if (shouldContain && !nextIds.includes(id)) nextIds.push(id);
+    }
+    if (nextIds.length === ids.length && nextIds.every((id, index) => id === ids[index])) return;
+    await this.putJson(FAILED_DEPOSIT_RECORDS_KEY, nextIds);
+  }
+
   private async updateFailedDepositRecords(entryId: string, shouldContain: boolean): Promise<void> {
     const ids = (await this.getJson<string[]>(FAILED_DEPOSIT_RECORDS_KEY)) ?? [];
-    const nextIds = shouldContain
-      ? ids.includes(entryId)
-        ? ids
-        : [...ids, entryId]
-      : ids.filter((id) => id !== entryId);
+    const exists = ids.includes(entryId);
+    if (shouldContain === exists) return;
+    const nextIds = shouldContain ? [...ids, entryId] : ids.filter((id) => id !== entryId);
     await this.putJson(FAILED_DEPOSIT_RECORDS_KEY, nextIds);
   }
 

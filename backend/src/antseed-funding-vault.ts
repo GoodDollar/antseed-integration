@@ -45,6 +45,15 @@ export class AntSeedFundingVaultClient {
     return ethers.id(id);
   }
 
+  /**
+   * Returns whether `id` has already been recorded as funded on `AntseedBuyerOperator`.
+   * Returns `false` when the funding bridge is disabled.
+   */
+  async isDepositUsed(id: string): Promise<boolean> {
+    if (!this.contract) return false;
+    return Boolean(await this.contract.usedDepositIds(this.toBytes32Id(id)));
+  }
+
   constructor(private readonly cfg: RuntimeConfig) {
     this.enabled = Boolean(cfg.ANTSEED_FUNDING_RPC_URL && cfg.ANTSEED_FUNDING_VAULT_ADDRESS && cfg.ANTSEED_FUNDING_OPERATOR_PRIVATE_KEY);
     if (this.enabled) {
@@ -135,6 +144,7 @@ export class AntSeedFundingVaultClient {
       });
       return { enabled: true, buyer, amountUsd: total.toString(), alreadyFunded: true };
     }
+    let lastTxHash: string | undefined;
     try {
       if (requireMinimum) {
         const deposits = await this.getDepositsContract();
@@ -151,7 +161,6 @@ export class AntSeedFundingVaultClient {
           return { enabled: true, buyer, amountUsd: total.toString(), skipped: true, skipReason };
         }
       }
-      let lastTxHash: string | undefined;
       let lastError: Error | undefined;
       for (let attempt = 1; attempt <= 2; attempt += 1) {
         if (attempt > 1) {
@@ -206,6 +215,15 @@ export class AntSeedFundingVaultClient {
       if (lastTxHash) Object.assign(error, { fundingTxHash: lastTxHash });
       throw error;
     } catch (error) {
+      if (await this.reconcileSubmittedDeposit(idHash, id, lastTxHash)) {
+        return {
+          enabled: true,
+          buyer,
+          amountUsd: total.toString(),
+          txHash: lastTxHash,
+          alreadyFunded: true
+        };
+      }
       const message = errorMessage(error);
       const fundingTxHash = error && typeof error === "object" && "fundingTxHash" in error ? String(error.fundingTxHash) : undefined;
       logError("funding.bridge.deposit.failed", {

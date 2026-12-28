@@ -68,6 +68,46 @@ export async function fundCredit(
     };
   }
   if (entry.fundingStatus === "failed") {
+    // Check on-chain idempotency before recalculating amounts or transitioning state so an
+    // already-funded retry reconciles quietly without mutating USD amounts or alerting.
+    if (typeof antseedFundingVault.isDepositUsed === "function") {
+      try {
+        if (await antseedFundingVault.isDepositUsed(entry.id)) {
+          const previousFundingTxHash = entry.fundingTxHash;
+          const pending = await store.retryFailedFunding(entry);
+          const shouldCredit = BigInt(pending.principalUsd) + BigInt(pending.bonusUsd) > 0n;
+          const updated = await store.markFundingResult(pending, {
+            funded: true,
+            txHash: previousFundingTxHash,
+            error: undefined,
+            credited: shouldCredit
+          });
+          logInfo("funding.retry.already-funded-on-chain", {
+            entryId: entry.id,
+            source: entry.source,
+            account: redactAddress(entry.account),
+            buyer: redactAddress(buyer),
+            txHash: redactHash(previousFundingTxHash)
+          });
+          return {
+            ...updated,
+            bridge: {
+              enabled: antseedFundingVault.enabled,
+              buyer,
+              amountUsd: pending.totalCreditUsd,
+              txHash: previousFundingTxHash,
+              alreadyFunded: true
+            }
+          };
+        }
+      } catch (checkError) {
+        logWarn("funding.retry.on-chain-check-failed", {
+          entryId: entry.id,
+          buyer: redactAddress(buyer),
+          message: errorMessage(checkError)
+        });
+      }
+    }
     if (runtimeConfig) {
       entry = await store.recalculateFundingAmounts(entry, runtimeConfig);
     }
@@ -108,7 +148,9 @@ export async function fundCredit(
       const updated = await store.markFundingResult(entry, {
         funded: false,
         txHash: previousFundingTxHash,
-        error: bridge.skipReason
+        error: bridge.skipReason,
+        // Below-minimum deposits are intentionally not retried on Base by cron.
+        retryable: false
       });
       logInfo("funding.skipped", {
         entryId: entry.id,
