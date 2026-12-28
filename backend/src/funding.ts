@@ -12,27 +12,38 @@ export async function retryFailedDeposits(
   cfg?: RuntimeConfig
 ): Promise<{ found: number; retried: number; funded: number; failed: number }> {
   const failedDeposits = await store.getFailedDeposits();
+  const failedDepositChanges = new Map<string, boolean>();
+  const deferFailedDepositRecordUpdate = (entryId: string, shouldContain: boolean) => {
+    failedDepositChanges.set(entryId, shouldContain);
+  };
   let retried = 0;
   let funded = 0;
   let failed = 0;
 
-  for (const failedDeposit of failedDeposits) {
-    retried += 1;
+  try {
+    for (const failedDeposit of failedDeposits) {
+      retried += 1;
 
-    try {
-      const result = await fundCredit(failedDeposit, store, antseedFundingVault, reportFailure, cfg);
-      if (result.fundingStatus === "funded") funded += 1;
-      else failed += 1;
-    } catch (error) {
-      failed += 1;
-      await reportFailure?.({
-        operation: "funding.deposit.retry",
-        chain: "base",
-        error,
-        entryId: failedDeposit.id,
-        buyer: failedDeposit.buyerAddress || failedDeposit.account
-      });
+      try {
+        const result = await fundCredit(failedDeposit, store, antseedFundingVault, reportFailure, cfg, {
+          deferFailedDepositRecordUpdate
+        });
+        if (result.fundingStatus === "funded") funded += 1;
+        else failed += 1;
+      } catch (error) {
+        failed += 1;
+        await reportFailure?.({
+          operation: "funding.deposit.retry",
+          chain: "base",
+          error,
+          entryId: failedDeposit.id,
+          buyer: failedDeposit.buyerAddress || failedDeposit.account
+        });
+      }
     }
+  } finally {
+    // Flush all `failRecords` mutations in at most one KV write per cron run to avoid 429s.
+    await store.applyFailedDepositRecordChanges(failedDepositChanges);
   }
 
   return { found: failedDeposits.length, retried, funded, failed };
@@ -43,10 +54,12 @@ export async function fundCredit(
   store: KVCreditStore,
   antseedFundingVault: AntSeedFundingVaultClient,
   reportFailureOrConfig?: FailureReporter | RuntimeConfig,
-  cfg?: RuntimeConfig
+  cfg?: RuntimeConfig,
+  options?: { deferFailedDepositRecordUpdate?: (entryId: string, shouldContain: boolean) => void }
 ): Promise<{ [key: string]: unknown }> {
   const reportFailure = typeof reportFailureOrConfig === "function" ? reportFailureOrConfig : reportFailureOrConfig?.reportFailure;
   const runtimeConfig = cfg ?? (typeof reportFailureOrConfig === "object" ? reportFailureOrConfig : undefined);
+  const deferFailedDepositRecordUpdate = options?.deferFailedDepositRecordUpdate;
   const buyer = entry.buyerAddress || entry.account;
   if (entry.fundingStatus === "funded") {
     logInfo("funding.already-funded", {
@@ -80,7 +93,8 @@ export async function fundCredit(
             funded: true,
             txHash: previousFundingTxHash,
             error: undefined,
-            credited: shouldCredit
+            credited: shouldCredit,
+            deferFailedDepositRecordUpdate
           });
           logInfo("funding.retry.already-funded-on-chain", {
             entryId: entry.id,
@@ -109,7 +123,7 @@ export async function fundCredit(
       }
     }
     if (runtimeConfig) {
-      entry = await store.recalculateFundingAmounts(entry, runtimeConfig);
+      entry = await store.recalculateFundingAmounts(entry, runtimeConfig, { writeEntry: false });
     }
     entry = await store.retryFailedFunding(entry);
   }
@@ -150,7 +164,8 @@ export async function fundCredit(
         txHash: previousFundingTxHash,
         error: bridge.skipReason,
         // Below-minimum deposits are intentionally not retried on Base by cron.
-        retryable: false
+        retryable: false,
+        deferFailedDepositRecordUpdate
       });
       logInfo("funding.skipped", {
         entryId: entry.id,
@@ -165,7 +180,8 @@ export async function fundCredit(
       funded: true,
       txHash: fundingTxHash,
       error: undefined,
-      credited: shouldCredit
+      credited: shouldCredit,
+      deferFailedDepositRecordUpdate
     });
     logInfo("funding.success", {
       entryId: entry.id,
@@ -189,7 +205,12 @@ export async function fundCredit(
     let updated: GdCreditEntry;
     const fundingTxHash = error && typeof error === "object" && "fundingTxHash" in error ? String(error.fundingTxHash) : undefined;
     try {
-      updated = await store.markFundingResult(entry, { funded: false, txHash: fundingTxHash ?? previousFundingTxHash, error: message });
+      updated = await store.markFundingResult(entry, {
+        funded: false,
+        txHash: fundingTxHash ?? previousFundingTxHash,
+        error: message,
+        deferFailedDepositRecordUpdate
+      });
     } catch (persistenceError) {
       logError("funding.failure-persistence.failed", { entryId: entry.id, message: errorMessage(persistenceError) });
       throw error;

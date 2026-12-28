@@ -1,9 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { KVCreditStore } from "../src/kv-credit-store.js";
+import { retryFailedDeposits } from "../src/funding.js";
 
 class MemoryKV {
   private data = new Map<string, string>();
+  public putCounts = new Map<string, number>();
 
   async get(key: string, type?: "text" | "json") {
     const raw = this.data.get(key) ?? null;
@@ -12,6 +14,7 @@ class MemoryKV {
   }
 
   async put(key: string, value: string) {
+    this.putCounts.set(key, (this.putCounts.get(key) ?? 0) + 1);
     this.data.set(key, value);
   }
 }
@@ -243,6 +246,98 @@ test("failed deposit IDs are tracked and removed after a successful retry", asyn
   const failed = (await store.getGdCredit(entry.id))!;
   const pending = await store.retryFailedFunding(failed);
   await store.markFundingResult(pending, { funded: true, txHash: "0xsuccess" });
+  assert.equal((await store.getFailedDeposits()).length, 0);
+});
+
+test("retryFailedFunding skips rewriting failRecords and markFundingResult skips unchanged writes", async () => {
+  const kv = new MemoryKV();
+  const store = new KVCreditStore(kv as never);
+  const entry = await store.recordGdCredit({
+    id: "deposit:no-op-fail-records",
+    account: "0xABC",
+    rootAccount: "0xROOT",
+    source: "deposit",
+    gdAmountWei: 1_000_000_000_000_000_000n,
+    gdPrice: 1,
+    isVerified: false,
+    maxBonusCapUsd: 0n,
+    regularBonusBps: 0n,
+    streamingBonusBps: 0n
+  });
+
+  await store.markFundingResult(entry, { funded: false, error: "rpc unavailable" });
+  assert.equal(kv.putCounts.get("failRecords"), 1);
+
+  const failed = (await store.getGdCredit(entry.id))!;
+  const pending = await store.retryFailedFunding(failed);
+  assert.equal(kv.putCounts.get("failRecords"), 1);
+
+  // Failing again keeps the entry in failRecords without rewriting the key.
+  await store.markFundingResult(pending, { funded: false, error: "still down" });
+  assert.equal(kv.putCounts.get("failRecords"), 1);
+});
+
+test("retryFailedDeposits batches failRecords writes and avoids duplicate gd-credit writes", async () => {
+  const kv = new MemoryKV();
+  const store = new KVCreditStore(kv as never);
+  const first = await store.recordGdCredit({
+    id: "deposit:batch-1",
+    account: "0xABC",
+    rootAccount: "0xROOT",
+    source: "deposit",
+    gdAmountWei: 1_000_000_000_000_000_000n,
+    gdPrice: 1,
+    isVerified: true,
+    maxBonusCapUsd: 100_000_000n,
+    regularBonusBps: 1_000n,
+    streamingBonusBps: 2_000n
+  });
+  const second = await store.recordGdCredit({
+    id: "deposit:batch-2",
+    account: "0xDEF",
+    rootAccount: "0xROOT",
+    source: "deposit",
+    gdAmountWei: 1_000_000_000_000_000_000n,
+    gdPrice: 1,
+    isVerified: true,
+    maxBonusCapUsd: 100_000_000n,
+    regularBonusBps: 1_000n,
+    streamingBonusBps: 2_000n
+  });
+  await store.markFundingResult(first, { funded: false, error: "temp 1" });
+  await store.markFundingResult(second, { funded: false, error: "temp 2" });
+  kv.putCounts.clear();
+
+  const cfg = {
+    GD_USD_PRICE: 1,
+    REGULAR_BONUS_BPS: 1_000n,
+    STREAMING_BONUS_BPS: 2_000n,
+    MAX_BONUS_CAP_USD: 100_000_000n
+  } as never;
+
+  // When both retries fail again, failRecords and monthly-bonus should not be written at all.
+  const failingVault = {
+    enabled: true,
+    depositForBuyerWithId: async () => {
+      throw new Error("rpc timeout");
+    }
+  } as never;
+  const failSummary = await retryFailedDeposits(store, failingVault, undefined, cfg);
+  assert.deepEqual(failSummary, { found: 2, retried: 2, funded: 0, failed: 2 });
+  assert.equal(kv.putCounts.get("failRecords") ?? 0, 0);
+  // Each retry writes gd-credit:<id> twice total: pending (with recalculated amounts) + failed.
+  assert.equal(kv.putCounts.get("gd-credit:deposit:batch-1"), 2);
+  assert.equal(kv.putCounts.get("gd-credit:deposit:batch-2"), 2);
+
+  // When both retries succeed, failRecords is written only once for the entire batch.
+  kv.putCounts.clear();
+  const succeedingVault = {
+    enabled: true,
+    depositForBuyerWithId: async () => ({ enabled: true, txHash: "0xok" })
+  } as never;
+  const okSummary = await retryFailedDeposits(store, succeedingVault, undefined, cfg);
+  assert.deepEqual(okSummary, { found: 2, retried: 2, funded: 2, failed: 0 });
+  assert.equal(kv.putCounts.get("failRecords"), 1);
   assert.equal((await store.getFailedDeposits()).length, 0);
 });
 
